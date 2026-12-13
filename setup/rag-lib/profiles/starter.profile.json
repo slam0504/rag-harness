@@ -1,0 +1,67 @@
+{
+  "profile_version": 1,
+  "project_id": "starter",
+  "display_name": "Starter Knowledge Base",
+  "knowledge_roots": [
+    "docs"
+  ],
+  "doc_globs": [
+    "*.md",
+    "**/*.md"
+  ],
+  "exclude_globs": [
+    "README.md",
+    "_*.md",
+    "**/_*.md"
+  ],
+  "owners": [
+    "maintainer",
+    "tech-lead"
+  ],
+  "doc_id_pattern": "^[a-z0-9][a-z0-9-]*$",
+  "document_types": [
+    "adr",
+    "decision",
+    "runbook",
+    "guide"
+  ],
+  "statuses": [
+    "draft",
+    "approved",
+    "superseded",
+    "deprecated"
+  ],
+  "inactive_statuses": [
+    "superseded",
+    "deprecated"
+  ],
+  "approved_status": "approved",
+  "draft_status": "draft",
+  "required_frontmatter": [
+    "title",
+    "doc_id",
+    "document_type",
+    "status",
+    "owner"
+  ],
+  "hashable_source_kinds": [
+    "local_owner_doc",
+    "git_snapshot"
+  ],
+  "config_binding": {
+    "file": "~/.rag-harness.json",
+    "docs_path_key": "kb_path",
+    "repo_path_key": "harness_path"
+  },
+  "chunking": {
+    "max_chars": 1500,
+    "fenced_entry_langs": [
+      "decision"
+    ]
+  },
+  "deny_patterns": [
+    "https?://",
+    "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,63}"
+  ],
+  "staging_dir_default": ".scratch/starter-drafts"
+}

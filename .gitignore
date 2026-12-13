@@ -1,0 +1,9 @@
+.scratch/
+__pycache__/
+*.pyc
+*.pyo
+*.sqlite
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+.DS_Store

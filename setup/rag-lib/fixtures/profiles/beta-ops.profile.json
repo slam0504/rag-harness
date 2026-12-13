@@ -1,0 +1,61 @@
+{
+  "profile_version": 1,
+  "project_id": "beta-ops",
+  "display_name": "Beta Operations Playbooks",
+  "knowledge_roots": [
+    "ops-kb"
+  ],
+  "doc_globs": [
+    "*.md",
+    "**/*.md"
+  ],
+  "exclude_globs": [
+    "_*.md",
+    "**/_*.md",
+    "archive/**"
+  ],
+  "owners": [
+    "beta-sre",
+    "beta-oncall"
+  ],
+  "doc_id_pattern": "^BETA-[A-Z]+-[0-9]{2}$",
+  "document_types": [
+    "playbook",
+    "postmortem",
+    "sop"
+  ],
+  "statuses": [
+    "draft",
+    "published",
+    "retired",
+    "archived"
+  ],
+  "inactive_statuses": [
+    "retired",
+    "archived"
+  ],
+  "approved_status": "published",
+  "draft_status": "draft",
+  "required_frontmatter": [
+    "title",
+    "doc_id",
+    "document_type",
+    "status",
+    "owner",
+    "service"
+  ],
+  "hashable_source_kinds": [
+    "local_owner_doc",
+    "git_snapshot"
+  ],
+  "chunking": {
+    "max_chars": 1200,
+    "fenced_entry_langs": [
+      "incident-rule"
+    ]
+  },
+  "deny_patterns": [
+    "https?://"
+  ],
+  "staging_dir_default": ".scratch/beta-drafts"
+}

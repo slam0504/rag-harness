@@ -1,0 +1,60 @@
+{
+  "profile_version": 1,
+  "project_id": "acme-notes",
+  "display_name": "Acme Engineering Notes",
+  "knowledge_roots": [
+    "notes"
+  ],
+  "doc_globs": [
+    "*.md",
+    "**/*.md"
+  ],
+  "exclude_globs": [
+    "_*.md",
+    "**/_*.md"
+  ],
+  "owners": [
+    "acme-team",
+    "acme-lead"
+  ],
+  "doc_id_pattern": "^ACME-[0-9]{3}$",
+  "document_types": [
+    "adr",
+    "runbook",
+    "note"
+  ],
+  "statuses": [
+    "draft",
+    "approved",
+    "superseded",
+    "deprecated"
+  ],
+  "inactive_statuses": [
+    "superseded",
+    "deprecated"
+  ],
+  "approved_status": "approved",
+  "draft_status": "draft",
+  "required_frontmatter": [
+    "title",
+    "doc_id",
+    "document_type",
+    "status",
+    "owner"
+  ],
+  "hashable_source_kinds": [
+    "local_owner_doc",
+    "git_snapshot"
+  ],
+  "chunking": {
+    "max_chars": 1500,
+    "fenced_entry_langs": [
+      "decision"
+    ]
+  },
+  "deny_patterns": [
+    "https?://",
+    "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,63}"
+  ],
+  "staging_dir_default": ".scratch/acme-drafts"
+}

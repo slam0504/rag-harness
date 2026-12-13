@@ -1,0 +1,6 @@
+interface:
+  display_name: "RAG Harness 知識庫 Router"
+  short_description: "離線查詢專案知識庫並驗證來源雜湊，再路由至對應 sub-skill"
+  default_prompt: "使用 $rag-harness-router 處理這個任務，先透過知識庫與來源雜湊驗證對齊現況，再提出可驗證的結論。"
+policy:
+  allow_implicit_invocation: true
