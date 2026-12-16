@@ -35,6 +35,7 @@ from ragcore.contracts import (  # noqa: E402
     STATE_LINES_OUT_OF_RANGE,
     STATE_NOT_APPLICABLE,
     STATE_SOURCE_HASH_MISMATCH,
+    STATE_SOURCE_UNAVAILABLE,
     STATE_VERIFIED,
     RagError,
     canonical_json,
@@ -226,6 +227,13 @@ def build_parser(sensitive_paths: Sequence[str] = ()) -> argparse.ArgumentParser
         required=True,
         help="Cited document ID to verify (repeatable).",
     )
+    p_build.add_argument(
+        "--strict-citation",
+        action="store_true",
+        default=False,
+        dest="strict_citation",
+        help="Enforce strict citation eligibility for documents and embedded entries.",
+    )
     _add_common_source_args(p_build)
 
     p_aud = sub.add_parser(
@@ -235,6 +243,13 @@ def build_parser(sensitive_paths: Sequence[str] = ()) -> argparse.ArgumentParser
     )
     p_aud.add_argument("--db", required=True, help="SQLite index database path.")
     p_aud.add_argument("--report", required=True, help="Audit report markdown/text file.")
+    p_aud.add_argument(
+        "--strict-citation",
+        action="store_true",
+        default=False,
+        dest="strict_citation",
+        help="Enforce strict citation eligibility for documents and embedded entries.",
+    )
     _add_common_source_args(p_aud)
 
     p_sent = sub.add_parser(
@@ -422,6 +437,48 @@ def _cmd_planner(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _load_entry_lookup(
+    storage: SqliteFtsStorage,
+    project: str | None,
+    label: str,
+) -> dict[str, list[tuple[str, str]]]:
+    where_sql = "WHERE project = ? AND kind = ? " if project else "WHERE kind = ? "
+    params: tuple[Any, ...] = (
+        (project, CHUNK_KIND_FENCED_ENTRY)
+        if project
+        else (CHUNK_KIND_FENCED_ENTRY,)
+    )
+    try:
+        rows = storage.conn.execute(
+            f"SELECT project, doc_id, attrs_json FROM chunk_meta {where_sql}"
+            "ORDER BY project ASC, doc_id ASC, ord ASC",
+            params,
+        ).fetchall()
+    except sqlite3.DatabaseError as exc:
+        raise RagError(
+            ERR_INDEX_UNAVAILABLE, f"index entry lookup query failed: {label}"
+        ) from exc
+
+    entries_index: dict[str, list[tuple[str, str]]] = {}
+    seen_pairs: dict[str, set[tuple[str, str]]] = {}
+    for row in rows:
+        try:
+            attrs = json.loads(row["attrs_json"])
+        except ValueError:
+            continue
+        if not isinstance(attrs, Mapping):
+            continue
+        eid = attrs.get("id") or attrs.get("entry_id")
+        if not isinstance(eid, str) or not eid:
+            continue
+        pair = (str(row["project"] or ""), str(row["doc_id"] or ""))
+        seen = seen_pairs.setdefault(eid, set())
+        if pair not in seen:
+            seen.add(pair)
+            entries_index.setdefault(eid, []).append(pair)
+    return entries_index
+
+
 def _evaluate_doc_ids(
     storage: SqliteFtsStorage,
     meta_dict: Mapping[str, Any],
@@ -431,6 +488,7 @@ def _evaluate_doc_ids(
     project: str | None,
     docs_path: str | None,
     repo_path: str | None,
+    strict_citation: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     raw_pmeta = meta_dict.get("profiles_meta")
     profiles_meta: Mapping[str, Any] = (
@@ -445,10 +503,197 @@ def _evaluate_doc_ids(
             seen_ids.add(clean_id)
             unique_ids.append(clean_id)
 
+    entries_index: dict[str, list[tuple[str, str]]] = (
+        _load_entry_lookup(storage, project, _safe_label(db_path))
+        if strict_citation
+        else {}
+    )
+
     checked: list[dict[str, Any]] = []
     failures: list[dict[str, Any]] = []
 
     for target_id in unique_ids:
+        if strict_citation:
+            ver = service.verify(
+                db_path,
+                doc_id=target_id,
+                project=project,
+                docs_path=docs_path,
+                repo_path=repo_path,
+                read_only=True,
+                backend=storage,
+                include_citation_eligibility=True,
+            )
+            docs_list = ver.get("documents") or []
+            if docs_list:
+                for doc_rec in docs_list:
+                    doc_proj = str(doc_rec.get("project") or "")
+                    doc_id = str(doc_rec.get("doc_id") or "")
+                    doc_status = str(doc_rec.get("status") or "")
+                    ver_state = str(doc_rec.get("verification_state") or "")
+                    superseded_by = list(doc_rec.get("superseded_by") or ())
+                    doc_elig = dict(doc_rec.get("citation_eligibility") or {})
+                    doc_reasons = set(doc_elig.get("reasons") or ())
+                    doc_warnings = [
+                        w
+                        for w in (ver.get("warnings") or ())
+                        if w.get("doc_id") == doc_id
+                    ]
+
+                    doc_ok = True
+                    if "superseded" in doc_reasons:
+                        doc_ok = False
+                        failures.append(
+                            {
+                                "doc_id": doc_id,
+                                "project": doc_proj,
+                                "code": "DOC_SUPERSEDED",
+                                "reason": "superseded",
+                                "status": doc_status,
+                                "superseded_by": superseded_by,
+                                "detail": f"document is superseded: {doc_id}",
+                            }
+                        )
+                    elif "inactive" in doc_reasons:
+                        doc_ok = False
+                        failures.append(
+                            {
+                                "doc_id": doc_id,
+                                "project": doc_proj,
+                                "code": "DOC_INACTIVE",
+                                "reason": "inactive",
+                                "status": doc_status,
+                                "superseded_by": superseded_by,
+                                "detail": f"document has inactive status '{doc_status}': {doc_id}",
+                            }
+                        )
+
+                    if "not_approved" in doc_reasons:
+                        doc_ok = False
+                        failures.append(
+                            {
+                                "doc_id": doc_id,
+                                "project": doc_proj,
+                                "code": "DOC_NOT_APPROVED",
+                                "reason": "not_approved",
+                                "status": doc_status,
+                                "detail": f"document is not approved ('{doc_status}'): {doc_id}",
+                            }
+                        )
+
+                    if ver_state in (
+                        STATE_SOURCE_HASH_MISMATCH,
+                        STATE_LINES_OUT_OF_RANGE,
+                        STATE_SOURCE_UNAVAILABLE,
+                    ):
+                        doc_ok = False
+                        failures.append(
+                            {
+                                "doc_id": doc_id,
+                                "project": doc_proj,
+                                "code": ver_state,
+                                "reason": (
+                                    "source_unavailable"
+                                    if ver_state == STATE_SOURCE_UNAVAILABLE
+                                    else "provenance_violation"
+                                ),
+                                "verification_state": ver_state,
+                                "warnings": doc_warnings,
+                                "detail": f"provenance check failed ({ver_state}): {doc_id}",
+                            }
+                        )
+
+                    for entry_rec in doc_rec.get("entries") or ():
+                        entry_elig = entry_rec.get("citation_eligibility") or {}
+                        if not entry_elig.get("citable"):
+                            doc_ok = False
+                            failures.append(
+                                {
+                                    "doc_id": doc_id,
+                                    "entry_id": entry_rec["entry_id"],
+                                    "project": doc_proj,
+                                    "code": "ENTRY_NOT_CITABLE",
+                                    "reason": "embedded_entry_not_citable",
+                                    "status": entry_rec["status"],
+                                    "reasons": list(entry_elig.get("reasons") or ()),
+                                    "detail": (
+                                        f"embedded entry '{entry_rec['entry_id']}' "
+                                        f"is not citable: {doc_id}"
+                                    ),
+                                }
+                            )
+
+                    checked.append(
+                        {
+                            "project": doc_proj,
+                            "doc_id": doc_id,
+                            "status": doc_status,
+                            "superseded_by": superseded_by,
+                            "verification_state": ver_state,
+                            "citation_eligibility": doc_elig,
+                            "ok": doc_ok,
+                        }
+                    )
+            elif target_id in entries_index:
+                for entry_proj, parent_doc_id in entries_index[target_id]:
+                    p_ver = service.verify(
+                        db_path,
+                        doc_id=parent_doc_id,
+                        project=entry_proj,
+                        docs_path=docs_path,
+                        repo_path=repo_path,
+                        read_only=True,
+                        backend=storage,
+                        include_citation_eligibility=True,
+                    )
+                    p_docs = p_ver.get("documents") or []
+                    if not p_docs:
+                        continue
+                    for entry_rec in p_docs[0].get("entries") or ():
+                        if entry_rec.get("entry_id") != target_id:
+                            continue
+                        entry_elig = entry_rec["citation_eligibility"]
+                        entry_ok = bool(entry_elig["citable"])
+                        if not entry_ok:
+                            failures.append(
+                                {
+                                    "doc_id": target_id,
+                                    "parent_doc_id": parent_doc_id,
+                                    "project": entry_proj,
+                                    "code": "ENTRY_NOT_CITABLE",
+                                    "reason": "entry_not_citable",
+                                    "status": entry_rec["status"],
+                                    "verification_state": entry_rec[
+                                        "verification_state"
+                                    ],
+                                    "reasons": list(entry_elig["reasons"]),
+                                    "detail": f"entry is not citable: {target_id}",
+                                }
+                            )
+                        checked.append(
+                            {
+                                "project": entry_proj,
+                                "doc_id": target_id,
+                                "parent_doc_id": parent_doc_id,
+                                "status": entry_rec["status"],
+                                "superseded_by": entry_rec["superseded_by"],
+                                "verification_state": entry_rec["verification_state"],
+                                "citation_eligibility": entry_elig,
+                                "ok": entry_ok,
+                            }
+                        )
+            else:
+                failures.append(
+                    {
+                        "doc_id": target_id,
+                        "project": project,
+                        "code": "DOC_NOT_FOUND",
+                        "reason": "not_found",
+                        "detail": f"document not found in index: {target_id}",
+                    }
+                )
+            continue
+
         ver = service.verify(
             db_path,
             doc_id=target_id,
@@ -549,6 +794,7 @@ def _cmd_builder(args: argparse.Namespace) -> int:
             project=args.project,
             docs_path=args.docs_path,
             repo_path=args.repo_path,
+            strict_citation=bool(getattr(args, "strict_citation", False)),
         )
     finally:
         storage.close()
@@ -605,6 +851,8 @@ def _extract_doc_citations(
     report_text: str,
     indexed_doc_ids: set[str],
     indexed_entry_ids: set[str],
+    *,
+    include_entries: bool = False,
 ) -> list[str]:
     citations: set[str] = set()
 
@@ -615,7 +863,11 @@ def _extract_doc_citations(
     for match in _DOC_KV_RE.finditer(report_text):
         citations.add(match.group(1))
 
-    for did in sorted(indexed_doc_ids, key=lambda item: (-len(item), item)):
+    match_ids = set(indexed_doc_ids)
+    if include_entries:
+        match_ids |= indexed_entry_ids
+
+    for did in sorted(match_ids, key=lambda item: (-len(item), item)):
         pattern = re.compile(
             r"(?<![A-Za-z0-9_-])" + re.escape(did) + r"(?![A-Za-z0-9_-])"
         )
@@ -624,9 +876,13 @@ def _extract_doc_citations(
 
     for match in _BARE_UPPER_DOC_RE.finditer(report_text):
         token = match.group(1)
-        if token in _IGNORED_TECH_TOKENS and token not in indexed_doc_ids:
+        if token in _IGNORED_TECH_TOKENS and token not in match_ids:
             continue
-        if token in indexed_entry_ids and token not in indexed_doc_ids:
+        if (
+            not include_entries
+            and token in indexed_entry_ids
+            and token not in indexed_doc_ids
+        ):
             continue
         citations.add(token)
 
@@ -649,13 +905,17 @@ def _cmd_auditor(args: argparse.Namespace) -> int:
             f"cannot read report file: {type(exc).__name__}",
         ) from exc
 
+    strict_citation = bool(getattr(args, "strict_citation", False))
     storage, meta_dict = _open_readonly_storage(args.db)
     try:
         indexed_doc_ids, indexed_entry_ids = _load_indexed_identifiers(
             storage, args.project, _safe_label(args.db)
         )
         cited_ids = _extract_doc_citations(
-            report_text, indexed_doc_ids, indexed_entry_ids
+            report_text,
+            indexed_doc_ids,
+            indexed_entry_ids,
+            include_entries=strict_citation,
         )
         checked, failures = _evaluate_doc_ids(
             storage,
@@ -665,6 +925,7 @@ def _cmd_auditor(args: argparse.Namespace) -> int:
             project=args.project,
             docs_path=args.docs_path,
             repo_path=args.repo_path,
+            strict_citation=strict_citation,
         )
     finally:
         storage.close()

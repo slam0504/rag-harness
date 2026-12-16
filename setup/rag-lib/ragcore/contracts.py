@@ -149,6 +149,24 @@ PRESENTATION_STATES: tuple[str, ...] = (
     PRESENTATION_DRAFT,
 )
 
+CITATION_REASON_NOT_FOUND: str = "not_found"
+CITATION_REASON_NOT_APPROVED: str = "not_approved"
+CITATION_REASON_SUPERSEDED: str = "superseded"
+CITATION_REASON_INACTIVE: str = "inactive"
+CITATION_REASON_SOURCE_UNAVAILABLE: str = "source_unavailable"
+CITATION_REASON_SOURCE_HASH_MISMATCH: str = "source_hash_mismatch"
+CITATION_REASON_LINES_OUT_OF_RANGE: str = "lines_out_of_range"
+
+CITATION_REASONS: tuple[str, ...] = (
+    CITATION_REASON_NOT_FOUND,
+    CITATION_REASON_NOT_APPROVED,
+    CITATION_REASON_SUPERSEDED,
+    CITATION_REASON_INACTIVE,
+    CITATION_REASON_SOURCE_UNAVAILABLE,
+    CITATION_REASON_SOURCE_HASH_MISMATCH,
+    CITATION_REASON_LINES_OUT_OF_RANGE,
+)
+
 RESULT_HITS: str = "HITS"
 RESULT_NO_HITS: str = "NO_HITS"
 
@@ -269,6 +287,8 @@ def build_supersede_index(
     entries: Iterable[Mapping[str, Any]] = (),
     *,
     approved_status: str = "approved",
+    inherit_entry_doc_status: bool = True,
+    draft_status: str = "draft",
 ) -> dict[str, Any]:
     """Compute dual-layer supersede maps scoped by project.
 
@@ -309,8 +329,10 @@ def build_supersede_index(
         raw_status = entry.get("status")
         if isinstance(raw_status, str) and raw_status:
             eff_status = raw_status
-        else:
+        elif inherit_entry_doc_status:
             eff_status = doc_statuses.get((project, doc_id), "")
+        else:
+            eff_status = draft_status
         entry_statuses[(project, entry_id)] = eff_status
         raw_sb = entry.get("superseded_by")
         sb = raw_sb if isinstance(raw_sb, str) and raw_sb else None
@@ -409,6 +431,59 @@ def resolve_presentation(
     return PRESENTATION_DRAFT
 
 
+def evaluate_citation_eligibility(
+    *,
+    exists: bool,
+    status: str = "",
+    approved_status: str = "approved",
+    inactive_statuses: Sequence[str] = ("superseded", "deprecated", "historical"),
+    superseded_by: Sequence[str] = (),
+    verification_state: str = STATE_NOT_APPLICABLE,
+) -> dict[str, Any]:
+    """Evaluate structured citation eligibility and sorted rejection reasons."""
+    if not exists:
+        return {
+            "exists": False,
+            "approved": False,
+            "effective": False,
+            "source_verified": False,
+            "citable": False,
+            "reasons": [CITATION_REASON_NOT_FOUND],
+        }
+
+    is_superseded = bool(superseded_by) or status == PRESENTATION_SUPERSEDED
+    is_inactive = (not is_superseded) and (status in inactive_statuses)
+    approved = status == approved_status
+    effective = approved and (not is_superseded) and (not is_inactive)
+    source_verified = verification_state in (STATE_VERIFIED, STATE_NOT_APPLICABLE)
+
+    reasons: set[str] = set()
+    if is_superseded:
+        reasons.add(CITATION_REASON_SUPERSEDED)
+    if is_inactive:
+        reasons.add(CITATION_REASON_INACTIVE)
+    if not approved:
+        reasons.add(CITATION_REASON_NOT_APPROVED)
+    if verification_state == STATE_SOURCE_UNAVAILABLE:
+        reasons.add(CITATION_REASON_SOURCE_UNAVAILABLE)
+    elif verification_state == STATE_SOURCE_HASH_MISMATCH:
+        reasons.add(CITATION_REASON_SOURCE_HASH_MISMATCH)
+    elif verification_state == STATE_LINES_OUT_OF_RANGE:
+        reasons.add(CITATION_REASON_LINES_OUT_OF_RANGE)
+    elif not source_verified:
+        reasons.add(CITATION_REASON_SOURCE_UNAVAILABLE)
+
+    citable = bool(exists and approved and effective and source_verified)
+    return {
+        "exists": True,
+        "approved": approved,
+        "effective": effective,
+        "source_verified": source_verified,
+        "citable": citable,
+        "reasons": sorted(reasons),
+    }
+
+
 # ---------------------------------------------------------------------------
 # Abstract provider and backend interfaces (CONTRACTS.md §4)
 # ---------------------------------------------------------------------------
@@ -461,6 +536,21 @@ class StorageBackend(ABC):
     @abstractmethod
     def close(self) -> None:
         """Release underlying connections or resources."""
+
+    def lookup_chunks(
+        self,
+        project: str,
+        *,
+        doc_id: str | None = None,
+        chunk_id: str | None = None,
+        entry_id: str | None = None,
+        chunk_ids: Sequence[str] | None = None,
+    ) -> list[RawHit]:
+        """Lookup chunks by exact identifiers scoped to `project` without tokenization."""
+        raise RagError(
+            ERR_INDEX_UNAVAILABLE,
+            "storage backend does not support exact chunk lookup",
+        )
 
 
 # ---------------------------------------------------------------------------

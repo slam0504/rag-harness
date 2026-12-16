@@ -171,8 +171,12 @@ def _build_source_record(
     src: Mapping[str, Any],
     docs_path: str | None,
     repo_path: str | None,
+    *,
+    cache: sourceverify.GitSnapshotCache | None = None,
 ) -> tuple[dict[str, Any], str]:
-    raw_verification = sourceverify.verify_source(dict(src), docs_path, repo_path)
+    raw_verification = sourceverify.verify_source(
+        dict(src), docs_path, repo_path, cache=cache
+    )
     verification = _sanitize_verification(
         raw_verification if isinstance(raw_verification, Mapping) else {},
         docs_path,
@@ -197,6 +201,8 @@ def verify_document(
     docs_path: str | None,
     repo_path: str | None,
     source_ids: Sequence[str] | None = None,
+    *,
+    cache: sourceverify.GitSnapshotCache | None = None,
 ) -> dict[str, Any]:
     """Verify declared sources for a document (or an entry's `source_ids` subset).
 
@@ -228,7 +234,9 @@ def verify_document(
                 continue
             seen_ids.add(raw_sid)
             if raw_sid in by_id:
-                record, state = _build_source_record(by_id[raw_sid], docs_path, repo_path)
+                record, state = _build_source_record(
+                    by_id[raw_sid], docs_path, repo_path, cache=cache
+                )
             else:
                 state = STATE_SOURCE_UNAVAILABLE
                 record = {
@@ -252,7 +260,7 @@ def verify_document(
                 )
     else:
         for src in doc_sources:
-            record, state = _build_source_record(src, docs_path, repo_path)
+            record, state = _build_source_record(src, docs_path, repo_path, cache=cache)
             sid = str(src.get("id") or "")
             verified_sources.append(record)
             states.append(state)

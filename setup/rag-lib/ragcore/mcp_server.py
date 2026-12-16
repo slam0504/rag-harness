@@ -79,8 +79,49 @@ TOOLS_LIST: tuple[dict[str, Any], ...] = (
                     "type": "string",
                     "description": "Optional git repository root override.",
                 },
+                "compact": {
+                    "type": "boolean",
+                    "description": "Return reversible compact query format deduplicating repeated sources.",
+                    "default": False,
+                },
+                "doc_id": {
+                    "type": "string",
+                    "description": "Exact document ID lookup (requires project).",
+                },
+                "chunk_id": {
+                    "type": "string",
+                    "description": "Exact chunk ID lookup (requires project).",
+                },
+                "chunk_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Exact chunk IDs list for lookup or expand (requires project).",
+                },
+                "entry_id": {
+                    "type": "string",
+                    "description": "Exact fenced-entry ID lookup (requires project).",
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["preview", "expand"],
+                    "description": "Optional two-stage retrieval mode.",
+                },
+                "preview_chars": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "default": 160,
+                    "description": "Maximum preview snippet character length when mode is preview.",
+                },
+                "expected_fingerprint": {
+                    "type": "string",
+                    "description": (
+                        "Expected expand_fingerprint from preview "
+                        "(index.input_manifest_fingerprint, or index.fingerprint for legacy indexes) "
+                        "required when mode is expand."
+                    ),
+                },
             },
-            "required": ["text"],
+            "required": [],
             "additionalProperties": False,
         },
         "annotations": {
@@ -111,6 +152,21 @@ TOOLS_LIST: tuple[dict[str, Any], ...] = (
                     "type": "string",
                     "description": "Optional git repository root override.",
                 },
+                "include_citation_eligibility": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Include structured citation eligibility and entry-level verification.",
+                },
+                "check_stale": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Check read-only index staleness against corpora specs.",
+                },
+                "corpora": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Corpus pairs <profile>:<root> used with check_stale.",
+                },
             },
             "required": [],
             "additionalProperties": False,
@@ -131,6 +187,14 @@ _RAG_QUERY_ALLOWED_KEYS: frozenset[str] = frozenset(
         "limit",
         "docs_path",
         "repo_path",
+        "compact",
+        "doc_id",
+        "chunk_id",
+        "chunk_ids",
+        "entry_id",
+        "mode",
+        "preview_chars",
+        "expected_fingerprint",
     }
 )
 _RAG_VERIFY_ALLOWED_KEYS: frozenset[str] = frozenset(
@@ -139,6 +203,9 @@ _RAG_VERIFY_ALLOWED_KEYS: frozenset[str] = frozenset(
         "project",
         "docs_path",
         "repo_path",
+        "include_citation_eligibility",
+        "check_stale",
+        "corpora",
     }
 )
 
@@ -251,6 +318,7 @@ class ReadOnlyMcpServer:
         self,
         extra_docs_path: str | None = None,
         extra_repo_path: str | None = None,
+        extra_paths: tuple[str, ...] = (),
     ) -> tuple[str, ...]:
         paths: list[str] = [self._db_path]
         for candidate in (
@@ -258,6 +326,7 @@ class ReadOnlyMcpServer:
             self._repo_path,
             extra_docs_path,
             extra_repo_path,
+            *extra_paths,
         ):
             if isinstance(candidate, str) and candidate:
                 paths.append(candidate)
@@ -306,10 +375,8 @@ class ReadOnlyMcpServer:
                 f"unexpected arguments for rag_query: {', '.join(unknown)}",
             )
 
-        if "text" not in arguments or arguments["text"] is None:
-            raise RagError(ERR_USAGE_ERROR, "missing required argument: text")
-        text = arguments["text"]
-        if not isinstance(text, str):
+        raw_text = arguments.get("text")
+        if raw_text is not None and not isinstance(raw_text, str):
             raise RagError(ERR_USAGE_ERROR, "argument 'text' must be a string")
 
         project = _optional_str_arg(arguments, "project")
@@ -319,6 +386,57 @@ class ReadOnlyMcpServer:
         limit = _optional_int_arg(arguments, "limit", 10)
         docs_override = _optional_str_arg(arguments, "docs_path")
         repo_override = _optional_str_arg(arguments, "repo_path")
+
+        compact = _optional_bool_arg(arguments, "compact", False)
+        doc_id = _optional_str_arg(arguments, "doc_id")
+        chunk_id = _optional_str_arg(arguments, "chunk_id")
+        entry_id = _optional_str_arg(arguments, "entry_id")
+        mode = _optional_str_arg(arguments, "mode")
+        expected_fingerprint = _optional_str_arg(arguments, "expected_fingerprint")
+
+        chunk_ids: list[str] | None = None
+        if "chunk_ids" in arguments and arguments["chunk_ids"] is not None:
+            raw_cids = arguments["chunk_ids"]
+            if not isinstance(raw_cids, list) or not raw_cids:
+                raise RagError(
+                    ERR_USAGE_ERROR,
+                    "argument 'chunk_ids' must be a non-empty list of strings",
+                )
+            dedup_cids: list[str] = []
+            seen_cids: set[str] = set()
+            for item in raw_cids:
+                if not isinstance(item, str) or not item.strip():
+                    raise RagError(
+                        ERR_USAGE_ERROR,
+                        "argument 'chunk_ids' elements must be non-empty strings",
+                    )
+                if item not in seen_cids:
+                    seen_cids.add(item)
+                    dedup_cids.append(item)
+            chunk_ids = dedup_cids
+
+        if "preview_chars" in arguments and arguments["preview_chars"] is not None:
+            raw_pc = arguments["preview_chars"]
+            if isinstance(raw_pc, bool) or not isinstance(raw_pc, int) or raw_pc < 1:
+                raise RagError(
+                    ERR_USAGE_ERROR,
+                    "argument 'preview_chars' must be a positive integer",
+                )
+            if mode != "preview":
+                raise RagError(
+                    ERR_USAGE_ERROR,
+                    "argument 'preview_chars' is only valid with mode='preview'",
+                )
+            preview_chars = raw_pc
+        else:
+            preview_chars = 160
+
+        has_exact_id = any(
+            v is not None for v in (doc_id, chunk_id, chunk_ids, entry_id)
+        )
+        if raw_text is None and not has_exact_id and mode != "expand":
+            raise RagError(ERR_USAGE_ERROR, "missing required argument: text")
+        text = "" if raw_text is None else raw_text
 
         effective_docs = docs_override if docs_override is not None else self._docs_path
         effective_repo = repo_override if repo_override is not None else self._repo_path
@@ -337,6 +455,14 @@ class ReadOnlyMcpServer:
             docs_path=effective_docs,
             repo_path=effective_repo,
             read_only=True,
+            compact=compact,
+            doc_id=doc_id,
+            chunk_id=chunk_id,
+            chunk_ids=chunk_ids,
+            entry_id=entry_id,
+            mode=mode,
+            preview_chars=preview_chars,
+            expected_fingerprint=expected_fingerprint,
         )
 
     def _call_rag_verify(self, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -351,23 +477,85 @@ class ReadOnlyMcpServer:
         project = _optional_str_arg(arguments, "project")
         docs_override = _optional_str_arg(arguments, "docs_path")
         repo_override = _optional_str_arg(arguments, "repo_path")
+        include_citation_eligibility = _optional_bool_arg(
+            arguments, "include_citation_eligibility", False
+        )
+        check_stale_flag = _optional_bool_arg(arguments, "check_stale", False)
+
+        corpora_list: list[str] = []
+        if "corpora" in arguments and arguments["corpora"] is not None:
+            raw_corpora = arguments["corpora"]
+            if not isinstance(raw_corpora, list):
+                raise RagError(
+                    ERR_USAGE_ERROR, "argument 'corpora' must be a list of strings"
+                )
+            for item in raw_corpora:
+                if not isinstance(item, str) or not item.strip():
+                    raise RagError(
+                        ERR_USAGE_ERROR,
+                        "argument 'corpora' entries must be non-empty strings",
+                    )
+            corpora_list = list(raw_corpora)
+
+        if corpora_list and not check_stale_flag:
+            raise RagError(
+                ERR_USAGE_ERROR, "corpora is only valid with check_stale=true"
+            )
+        if check_stale_flag and not corpora_list:
+            raise RagError(
+                ERR_USAGE_ERROR, "check_stale requires non-empty corpora"
+            )
 
         effective_docs = docs_override if docs_override is not None else self._docs_path
         effective_repo = repo_override if repo_override is not None else self._repo_path
 
-        return service.verify(
+        result = service.verify(
             self._db_path,
             doc_id=doc_id,
             project=project,
             docs_path=effective_docs,
             repo_path=effective_repo,
             read_only=True,
+            include_citation_eligibility=include_citation_eligibility,
         )
+        if check_stale_flag:
+            from ragcore.cli import parse_corpus_spec
+            from ragcore.profile import load_profile
+
+            parsed_corpora = [
+                (load_profile(profile_spec), root)
+                for profile_spec, root in (
+                    parse_corpus_spec(spec) for spec in corpora_list
+                )
+            ]
+            st = service.check_stale(self._db_path, parsed_corpora, read_only=True)
+            result["index"] = st["index"]
+            result["staleness"] = {
+                "stale": st["stale"],
+                "reasons": st["reasons"],
+                "stored_input_manifest_fingerprint": st[
+                    "stored_input_manifest_fingerprint"
+                ],
+                "current_input_manifest_fingerprint": st[
+                    "current_input_manifest_fingerprint"
+                ],
+            }
+        return result
 
     def _call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         arg_docs = arguments.get("docs_path") if isinstance(arguments.get("docs_path"), str) else None
         arg_repo = arguments.get("repo_path") if isinstance(arguments.get("repo_path"), str) else None
-        sensitive = self._sensitive_paths(arg_docs, arg_repo)
+        extra_paths: list[str] = []
+        raw_corpora = arguments.get("corpora")
+        if isinstance(raw_corpora, list):
+            for item in raw_corpora:
+                if isinstance(item, str) and item:
+                    if "/" in item or "\\" in item or os.path.isabs(item):
+                        extra_paths.append(item)
+                    for part in item.split(":"):
+                        if part and ("/" in part or "\\" in part or os.path.isabs(part)):
+                            extra_paths.append(part)
+        sensitive = self._sensitive_paths(arg_docs, arg_repo, tuple(extra_paths))
 
         try:
             if name == "rag_query":

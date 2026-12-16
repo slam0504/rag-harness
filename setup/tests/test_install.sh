@@ -411,6 +411,80 @@ rm -f "${T7_NO_TW}/setup/rag-lib/teamwork/tw_adapter.py"
 run_cmd "${T7_DIR}/ntw_out.txt" "${T7_DIR}/ntw_err.txt" \
   bash "${INSTALL_SH}" --check --root "${T7_NO_TW}"
 assert_rc 1 "T7e missing tw_adapter.py" "${T7_DIR}/ntw_err.txt"
+
+# 7g: missing referenced shared sub-file
+T7_NO_DELEGATION="${T7_DIR}/no_delegation"
+make_check_copy "${T7_NO_DELEGATION}"
+rm -f "${T7_NO_DELEGATION}/skills/shared/delegation.md"
+run_cmd "${T7_DIR}/ndel_out.txt" "${T7_DIR}/ndel_err.txt" \
+  bash "${INSTALL_SH}" --check --root "${T7_NO_DELEGATION}"
+assert_rc 1 "T7f missing referenced shared sub-file" "${T7_DIR}/ndel_err.txt"
+grep -qF "ERROR: referenced non-empty skill sub-file missing: skills/shared/delegation.md" "${T7_DIR}/ndel_err.txt" \
+  || fail "T7f missing referenced sub-file diagnostic"
+
+# 7h: invalid UTF-8 in skills/shared/ai-operations.md and skills/SKILL.md (single-line, no abs paths)
+T7_BAD_UTF8_AIOPS="${T7_DIR}/bad_utf8_aiops"
+make_check_copy "${T7_BAD_UTF8_AIOPS}"
+printf 'bad\377\376utf8\n' > "${T7_BAD_UTF8_AIOPS}/skills/shared/ai-operations.md"
+run_cmd "${T7_DIR}/bu_ai_out.txt" "${T7_DIR}/bu_ai_err.txt" \
+  bash "${INSTALL_SH}" --check --root "${T7_BAD_UTF8_AIOPS}"
+assert_rc 1 "T7h invalid UTF-8 in skills/shared/ai-operations.md" "${T7_DIR}/bu_ai_err.txt"
+[[ "$(wc -l < "${T7_DIR}/bu_ai_err.txt" | tr -d ' ')" == "1" ]] || fail "T7h ai-operations.md stderr not single-line"
+grep -qF "ERROR: cannot read skills/shared/ai-operations.md:" "${T7_DIR}/bu_ai_err.txt" \
+  || fail "T7h ai-operations.md missing masked relative error"
+! grep -qF "${T7_DIR}" "${T7_DIR}/bu_ai_err.txt" || fail "T7h ai-operations.md leaked T7_DIR"
+! grep -qE '(^|[[:space:]:])/[^[:space:]]+/' "${T7_DIR}/bu_ai_err.txt" || fail "T7h ai-operations.md leaked absolute path"
+
+T7_BAD_UTF8_SKILL="${T7_DIR}/bad_utf8_skill"
+make_check_copy "${T7_BAD_UTF8_SKILL}"
+printf 'bad\377\376utf8\n' > "${T7_BAD_UTF8_SKILL}/skills/SKILL.md"
+run_cmd "${T7_DIR}/bu_sk_out.txt" "${T7_DIR}/bu_sk_err.txt" \
+  bash "${INSTALL_SH}" --check --root "${T7_BAD_UTF8_SKILL}"
+assert_rc 1 "T7h invalid UTF-8 in skills/SKILL.md" "${T7_DIR}/bu_sk_err.txt"
+[[ "$(wc -l < "${T7_DIR}/bu_sk_err.txt" | tr -d ' ')" == "1" ]] || fail "T7h SKILL.md stderr not single-line"
+grep -qF "ERROR: cannot read skills/SKILL.md:" "${T7_DIR}/bu_sk_err.txt" \
+  || fail "T7h SKILL.md missing masked relative error"
+! grep -qF "${T7_DIR}" "${T7_DIR}/bu_sk_err.txt" || fail "T7h SKILL.md leaked T7_DIR"
+! grep -qE '(^|[[:space:]:])/[^[:space:]]+/' "${T7_DIR}/bu_sk_err.txt" || fail "T7h SKILL.md leaked absolute path"
+
+# 7i: unreadable skills/shared/ai-operations.md (single-line, no abs paths; non-root only)
+if [[ "$(id -u)" -ne 0 ]]; then
+  T7_UNREADABLE="${T7_DIR}/unreadable_aiops"
+  make_check_copy "${T7_UNREADABLE}"
+  chmod 000 "${T7_UNREADABLE}/skills/shared/ai-operations.md"
+  run_cmd "${T7_DIR}/ur_out.txt" "${T7_DIR}/ur_err.txt" \
+    bash "${INSTALL_SH}" --check --root "${T7_UNREADABLE}"
+  chmod 644 "${T7_UNREADABLE}/skills/shared/ai-operations.md"
+  assert_rc 1 "T7i unreadable skills/shared/ai-operations.md" "${T7_DIR}/ur_err.txt"
+  [[ "$(wc -l < "${T7_DIR}/ur_err.txt" | tr -d ' ')" == "1" ]] || fail "T7i stderr not single-line"
+  grep -qF "ERROR: cannot read skills/shared/ai-operations.md:" "${T7_DIR}/ur_err.txt" \
+    || fail "T7i missing masked relative error"
+  ! grep -qF "${T7_DIR}" "${T7_DIR}/ur_err.txt" || fail "T7i leaked T7_DIR"
+  ! grep -qE '(^|[[:space:]:])/[^[:space:]]+/' "${T7_DIR}/ur_err.txt" || fail "T7i leaked absolute path"
+fi
+
+# 7j: invalid single-quoted YAML scalar with external absolute path in SKILL.md frontmatter
+T7_BAD_YAML="${T7_DIR}/bad_yaml"
+make_check_copy "${T7_BAD_YAML}"
+T7_EXT_SECRET_PATH="${T7_DIR}/external-secret/notes"
+cat > "${T7_BAD_YAML}/skills/SKILL.md" <<EOF
+---
+harness_type: rule
+name: rag-harness-router
+description: '${T7_EXT_SECRET_PATH}'
+---
+
+# rag-harness-router
+EOF
+run_cmd "${T7_DIR}/by_out.txt" "${T7_DIR}/by_err.txt" \
+  bash "${INSTALL_SH}" --check --root "${T7_BAD_YAML}"
+assert_rc 1 "T7j invalid YAML scalar with external path" "${T7_DIR}/by_err.txt"
+[[ "$(wc -l < "${T7_DIR}/by_err.txt" | tr -d ' ')" == "1" ]] || fail "T7j stderr not single-line"
+grep -qF "ERROR: invalid skills/SKILL.md frontmatter" "${T7_DIR}/by_err.txt" \
+  || fail "T7j missing frontmatter error diagnostic"
+! grep -qF "external-secret" "${T7_DIR}/by_err.txt" || fail "T7j leaked external-secret scalar"
+! grep -qF "${T7_DIR}" "${T7_DIR}/by_err.txt" || fail "T7j leaked T7_DIR"
+! grep -qE '(^|[[:space:]:"'\''])/[^[:space:]]+/' "${T7_DIR}/by_err.txt" || fail "T7j leaked absolute path"
 pass "T7 --check --root negative tests all exit 1"
 
 # ─── Test 8: --print-workflow-cmd ──────────────────────────────────
@@ -456,10 +530,14 @@ mkdir -p "${T9_DIR}"
 run_cmd "${T9_DIR}/noargs_out.txt" "${T9_DIR}/noargs_err.txt" \
   bash "${INSTALL_SH}"
 assert_rc 64 "T9 no arguments" "${T9_DIR}/noargs_err.txt"
+[[ "$(wc -l < "${T9_DIR}/noargs_err.txt" | tr -d ' ')" == "1" ]] || fail "T9 noargs stderr not single-line"
+grep -qF "ERROR:" "${T9_DIR}/noargs_err.txt" || fail "T9 noargs missing ERROR:"
 
 run_cmd "${T9_DIR}/unk_out.txt" "${T9_DIR}/unk_err.txt" \
   bash "${INSTALL_SH}" --unknown-mode
 assert_rc 64 "T9 unknown mode" "${T9_DIR}/unk_err.txt"
+[[ "$(wc -l < "${T9_DIR}/unk_err.txt" | tr -d ' ')" == "1" ]] || fail "T9 unknown mode stderr not single-line"
+grep -qF "ERROR:" "${T9_DIR}/unk_err.txt" || fail "T9 unknown mode missing ERROR:"
 
 run_cmd "${T9_DIR}/nokb_out.txt" "${T9_DIR}/nokb_err.txt" \
   bash "${INSTALL_SH}" --init --profile "${ACME_PROFILE}" --home "${T9_DIR}/home"
@@ -476,10 +554,57 @@ assert_rc 64 "T9 --init --example mixed with --profile" "${T9_DIR}/mix_err.txt"
 run_cmd "${T9_DIR}/chkarg_out.txt" "${T9_DIR}/chkarg_err.txt" \
   bash "${INSTALL_SH}" --check --root
 assert_rc 64 "T9 --check --root missing value" "${T9_DIR}/chkarg_err.txt"
+[[ "$(wc -l < "${T9_DIR}/chkarg_err.txt" | tr -d ' ')" == "1" ]] || fail "T9 --check --root missing value stderr not single-line"
+grep -qF "ERROR:" "${T9_DIR}/chkarg_err.txt" || fail "T9 --check --root missing value missing ERROR:"
 
 run_cmd "${T9_DIR}/uninst_unk_out.txt" "${T9_DIR}/uninst_unk_err.txt" \
   bash "${INSTALL_SH}" --uninstall --unknown-opt
 assert_rc 64 "T9 --uninstall unknown option" "${T9_DIR}/uninst_unk_err.txt"
+[[ "$(wc -l < "${T9_DIR}/uninst_unk_err.txt" | tr -d ' ')" == "1" ]] || fail "T9 --uninstall unknown option stderr not single-line"
+grep -qF "ERROR:" "${T9_DIR}/uninst_unk_err.txt" || fail "T9 --uninstall unknown option missing ERROR:"
+
+run_cmd "${T9_DIR}/chk_unk_out.txt" "${T9_DIR}/chk_unk_err.txt" \
+  bash "${INSTALL_SH}" --check --unknown-flag
+assert_rc 64 "T9 --check unknown flag" "${T9_DIR}/chk_unk_err.txt"
+[[ "$(wc -l < "${T9_DIR}/chk_unk_err.txt" | tr -d ' ')" == "1" ]] || fail "T9 --check unknown flag stderr not single-line"
+grep -qF "ERROR:" "${T9_DIR}/chk_unk_err.txt" || fail "T9 --check unknown flag missing ERROR:"
+! grep -qF "${T9_DIR}" "${T9_DIR}/chk_unk_err.txt" || fail "T9 --check unknown flag leaked T9_DIR"
+! grep -qE '(^|[[:space:]:"'\''])/[^[:space:]]+/' "${T9_DIR}/chk_unk_err.txt" || fail "T9 --check unknown flag leaked absolute path"
+
+run_cmd "${T9_DIR}/chk_path_out.txt" "${T9_DIR}/chk_path_err.txt" \
+  bash "${INSTALL_SH}" --check "${T9_DIR}/private-arg"
+assert_rc 64 "T9 --check path argument masked" "${T9_DIR}/chk_path_err.txt"
+[[ "$(wc -l < "${T9_DIR}/chk_path_err.txt" | tr -d ' ')" == "1" ]] || fail "T9 --check path arg stderr not single-line"
+grep -qF "ERROR:" "${T9_DIR}/chk_path_err.txt" || fail "T9 --check path arg missing ERROR:"
+! grep -qF "${T9_DIR}" "${T9_DIR}/chk_path_err.txt" || fail "T9 --check path arg leaked T9_DIR"
+! grep -qF "private-arg" "${T9_DIR}/chk_path_err.txt" || fail "T9 --check path arg leaked private-arg"
+! grep -qE '(^|[[:space:]:"'\''])/[^[:space:]]+/' "${T9_DIR}/chk_path_err.txt" || fail "T9 --check path arg leaked absolute path"
+
+run_cmd "${T9_DIR}/chk_nl_out.txt" "${T9_DIR}/chk_nl_err.txt" \
+  bash "${INSTALL_SH}" --check $'--unknown\nsecond-line'
+assert_rc 64 "T9 --check newline unknown option" "${T9_DIR}/chk_nl_err.txt"
+[[ "$(wc -l < "${T9_DIR}/chk_nl_err.txt" | tr -d ' ')" == "1" ]] || fail "T9 --check newline unknown option stderr not single-line"
+grep -qF "ERROR:" "${T9_DIR}/chk_nl_err.txt" || fail "T9 --check newline unknown option missing ERROR:"
+! grep -qF "second-line" "${T9_DIR}/chk_nl_err.txt" || fail "T9 --check newline unknown option leaked second-line"
+! grep -qE '(^|[[:space:]:"'\''])/[^[:space:]]+/' "${T9_DIR}/chk_nl_err.txt" || fail "T9 --check newline unknown option leaked path"
+
+run_cmd "${T9_DIR}/mode_nl_out.txt" "${T9_DIR}/mode_nl_err.txt" \
+  bash "${INSTALL_SH}" $'--bad\nmode'
+assert_rc 64 "T9 newline unknown mode" "${T9_DIR}/mode_nl_err.txt"
+[[ "$(wc -l < "${T9_DIR}/mode_nl_err.txt" | tr -d ' ')" == "1" ]] || fail "T9 newline unknown mode stderr not single-line"
+grep -qF "ERROR: unknown mode: <arg>" "${T9_DIR}/mode_nl_err.txt" || fail "T9 newline unknown mode missing masked ERROR:"
+! grep -qF -- "--bad" "${T9_DIR}/mode_nl_err.txt" || fail "T9 newline unknown mode leaked --bad"
+! grep -qE '^mode$' "${T9_DIR}/mode_nl_err.txt" || fail "T9 newline unknown mode leaked second line"
+! grep -qE '(^|[[:space:]:"'\''])/[^[:space:]]+/' "${T9_DIR}/mode_nl_err.txt" || fail "T9 newline unknown mode leaked path"
+
+run_cmd "${T9_DIR}/chk_path_nl_out.txt" "${T9_DIR}/chk_path_nl_err.txt" \
+  bash "${INSTALL_SH}" --check $'/tmp-probe\nsecond-line'
+assert_rc 64 "T9 --check path+newline argument" "${T9_DIR}/chk_path_nl_err.txt"
+[[ "$(wc -l < "${T9_DIR}/chk_path_nl_err.txt" | tr -d ' ')" == "1" ]] || fail "T9 --check path+newline stderr not single-line"
+grep -qF "ERROR:" "${T9_DIR}/chk_path_nl_err.txt" || fail "T9 --check path+newline missing ERROR:"
+! grep -qF "second-line" "${T9_DIR}/chk_path_nl_err.txt" || fail "T9 --check path+newline leaked second-line"
+! grep -qF "tmp-probe" "${T9_DIR}/chk_path_nl_err.txt" || fail "T9 --check path+newline leaked tmp-probe"
+! grep -qE '(^|[[:space:]:"'\''])/[^[:space:]]+/' "${T9_DIR}/chk_path_nl_err.txt" || fail "T9 --check path+newline leaked path"
 
 run_cmd "${T9_DIR}/help_out.txt" "${T9_DIR}/help_err.txt" \
   bash "${INSTALL_SH}" --help

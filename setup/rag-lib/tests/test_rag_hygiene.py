@@ -121,6 +121,18 @@ class TestAuditHygiene(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("OK:", proc.stdout)
 
+    def test_positive_linked_worktree_git_pointer_file_is_excluded(self) -> None:
+        root = self._case_dir("linked-worktree")
+        _write_text(os.path.join(root, "README.md"), "# Linked worktree\n")
+        _write_text(
+            os.path.join(root, ".git"),
+            "gitdir: /Us" + "ers/dev/repo/.git/worktrees/wt1\n",
+        )
+
+        proc = _run_audit("--root", root)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("OK:", proc.stdout)
+
     def test_positive_self_scan_with_paths(self) -> None:
         proc = _run_audit(
             "--root",

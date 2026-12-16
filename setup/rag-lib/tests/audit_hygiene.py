@@ -137,7 +137,7 @@ def _collect_targets(
         for dirpath, dirnames, filenames in os.walk(root):
             dirnames[:] = [d for d in sorted(dirnames) if d not in _EXCLUDED_DIRS]
             for fname in sorted(filenames):
-                if _is_excluded_filename(fname):
+                if fname in _EXCLUDED_DIRS or _is_excluded_filename(fname):
                     continue
                 full = os.path.join(dirpath, fname)
                 rel = os.path.relpath(full, root).replace(os.sep, "/")
@@ -160,13 +160,14 @@ def _collect_targets(
             for dirpath, dirnames, filenames in os.walk(full):
                 dirnames[:] = [d for d in sorted(dirnames) if d not in _EXCLUDED_DIRS]
                 for fname in sorted(filenames):
-                    if _is_excluded_filename(fname):
+                    if fname in _EXCLUDED_DIRS or _is_excluded_filename(fname):
                         continue
                     child_full = os.path.join(dirpath, fname)
                     child_rel = os.path.relpath(child_full, root).replace(os.sep, "/")
                     targets.add(child_rel)
         else:
-            if not _is_excluded_filename(os.path.basename(full)):
+            base_name = os.path.basename(full)
+            if base_name not in _EXCLUDED_DIRS and not _is_excluded_filename(base_name):
                 targets.add(rel)
 
     return sorted(targets), findings

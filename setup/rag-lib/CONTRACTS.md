@@ -10,7 +10,7 @@
 setup/rag-lib/
   ragcore/        __init__ contracts profile chunking corpus tokenize embedding
                   storage_sqlite storage_memory indexer retriever provenance
-                  service cli mcp_server writeback
+                  service cli mcp_server writeback compact
                   minischema sourceverify yamlsubset
   profiles/       starter.profile.json
   profile.schema.json   CONTRACTS.md   README.md
@@ -276,3 +276,69 @@ rag.py verify --db DB [--doc-id ID] [--project P] [--docs-path D] [--repo-path R
 - 檔案走訪一律 `sorted()`；索引寫入順序為 `(project, doc_id, ord)`；索引內不寫入時間戳。
 - 測試檔命名 `test_rag_<主題>.py`；暫存資料透過 `_rag_testutil.scratch_dir()` 寫入 `RAG_SCRATCH`（預設 `./.scratch/generic-rag`）。
 - 純內聚套件匯入（將 `setup/rag-lib` 加入 `sys.path` 後直接匯入 `ragcore.*`），無外部跨目錄依賴。
+
+---
+
+## 11. 可選相容擴充契約（預設行為與凍結模型 100% 不變）
+
+本節規範於凍結契約（§§1–10）之上新增之選用相容擴充能力；未啟用任何新參數或旗標時，既有的資料模型、抽象方法集、預設 `canonical_json` 輸出鍵集合、CLI／MCP 預設行為與退出碼 100% 維持不變。
+
+### 11.1 單次請求有界 Git 快照快取（`GitSnapshotCache`）
+
+- `ragcore/sourceverify.py` 提供 `GitSnapshotCache(max_entries=256, max_total_bytes=64 * 1024 * 1024)`，僅於單次 `service.query` 或 `service.verify` 請求生命週期內使用，請求結束時於 `finally` 區塊立即呼叫 `clear()` 釋放，絕不跨請求保留狀態，亦不跨請求快取本機 `local_owner_doc` 內容。
+- 快取鍵固定為 `(realpath(repo_path), 40 碼完整 commit SHA, path)`；對於非 40 碼十六進位完整 SHA 不進行跨解析快取重用。
+- 每次來源驗證仍各自獨立核對預期 `sha256` 與 `lines` 範圍，回傳結果與未啟用快取時逐字一致。
+
+### 11.2 完整輸入清單指紋與唯讀過期偵測（`input_manifest_fingerprint`、`check_stale`）
+
+- 既有片段文字指紋 `index.fingerprint`（`compute_corpus_fingerprint`）語意維持不變；索引 `meta` 另寫入獨立欄位 `input_manifest` 與 `input_manifest_fingerprint`（`compute_input_manifest_fingerprint`）。
+- `input_manifest` 涵蓋依 `project_id` 排序的各專案 `profile_sha256`、依相對路徑排序之檔案清單與全文 `sha256`（單次讀檔計算，不含絕對路徑與時間戳），以及規則版本常數 `CORPUS_PARSER_VERSION`（`1`）、`CHUNKING_RULE_VERSION`（`2`）、`PROFILE_RULE_VERSION`（`2`）。
+- `indexer.build_index(..., include_manifest=False)` 與 `rag.py index --include-manifest` 為選用輸出；預設建置摘要鍵集合不變。
+- 唯讀過期偵測入口：
+  - `service.check_stale(db_path, corpora, *, read_only=True, backend=None)`
+  - `rag.py verify --db DB --check-stale --corpus <profile>:<root> [--corpus ...]`
+  - MCP `rag_verify` 選用參數 `check_stale: true` 搭配非空 `corpora`（預設皆為唯讀開啟 DB，不覆寫或重建索引）。
+- 回傳結構區分（核心過期欄位為 `stale`（bool）、固定排序之 `reasons`（值域：`missing_input_manifest`、`rule_version_changed`、`project_added:<proj>`、`project_removed:<proj>`、`profile_changed:<proj>`、`file_added:<proj>:<path>`、`file_removed:<proj>:<path>`、`file_modified:<proj>:<path>`、`manifest_fingerprint_mismatch`）、`stored_input_manifest_fingerprint` 與 `current_input_manifest_fingerprint`；缺少 `input_manifest`／`input_manifest_fingerprint` 之舊版索引一律回報 `stale=true` 與 `["missing_input_manifest"]`）：
+  - `service.check_stale` 直接回傳頂層 `{index, stale, reasons, stored_input_manifest_fingerprint, current_input_manifest_fingerprint}`（其中 `index` 包含 `input_manifest_fingerprint`）。
+  - `rag.py verify --check-stale --corpus ...` 與 MCP `rag_verify`（`check_stale: true` 搭配 `corpora`）保留原本 `verify` 輸出物件，將 `result["index"]` 更新為包含 `input_manifest_fingerprint`，並於頂層附加 `result["staleness"] = {stale, reasons, stored_input_manifest_fingerprint, current_input_manifest_fingerprint}`（`rag.py` 退出碼仍僅於 `has_violation` 為 `true` 時回 `1`，否則回 `0`）。
+
+### 11.3 引用資格明確化與條目級來源隔離（`citation_eligibility`、`--citation-eligibility`、`--strict-citation`）
+
+- 預設 `service.verify`（包含未知 `doc_id` 時回傳 `ok=true, documents=[]`）與預設 `teamwork/tw_adapter.py` 之輸出結構及退出碼完全維持不變。
+- 啟用 `service.verify(..., include_citation_eligibility=True)`、`rag.py verify --citation-eligibility` 或 MCP `rag_verify` 參數 `include_citation_eligibility=true` 時：
+  - 每筆文件紀錄附加 `superseded_by`、`citation_eligibility` 與內嵌 `fenced-entry` 清單 `entries[]`（每筆含 `entry_id`、`chunk_id`、`ord`、`status`、`superseded_by`、`sources`、`verification_state`、`citation_eligibility`）。
+  - 若同時指定 `doc_id`，回傳頂層額外附加 `requested: {doc_id, project, citation_eligibility}`（未知 `doc_id` 明確回報 `exists=false, citable=false, reasons=["not_found"]`）。
+- `citation_eligibility` 結構固定為 `{exists, approved, effective, source_verified, citable, reasons}`；`CITATION_REASONS`（定義於 `ragcore/contracts.py`）值域為 `not_found`、`not_approved`、`superseded`、`inactive`、`source_unavailable`、`source_hash_mismatch`、`lines_out_of_range`（去重後遞增排序）。
+- 文件與內嵌條目各自獨立核對狀態、取代關係與完整來源集合：條目未標 `status` 時保守視為草稿；內嵌 `sources` 支援參照父文件來源 ID 或獨立 inline 定義且互不遮蔽，畸形條目來源明確判定為 `SOURCE_UNAVAILABLE`／`citable=false`。
+- `teamwork/tw_adapter.py` 於 `builder` 與 `auditor` 子命令提供選用 `--strict-citation` 旗標，啟用時攔截 `draft`、內嵌未核准條目或 `SOURCE_UNAVAILABLE`／雜湊／行號異常引用並回傳 `ok=false`（exit `1`）。
+
+### 11.4 中文詞組／同表格列排序加權與超長表格選用分片（`split_tables`）
+
+- 多字繁體中文查詢保留既有單字 CJK `AND` 召回集合，並於 SQLite 與 InMemory 雙後端統一套用 `compute_cjk_phrase_boost` 與有界飽和詞頻 `compute_cjk_saturated_tf`（嚴格 `< 0.25`），確保完整連續詞組與同表格列命中穩定優先於分散單字命中，且雙後端排序一致。
+- Profile `chunking` 支援選填布林欄位 `split_tables`（由 `load_profile_schema()` 相容注入 `chunking.properties`，預設 `false` 維持超長 fenced block 與單一段落不切分、既有 `chunk_id` 與 `fingerprint` 不變）。
+- 明確設定 `split_tables: true` 時，超過 `max_chars` 之 GFM Markdown 表格（包含與前後文字無空行相鄰之表格）依資料列分片並於每片保留表頭與分隔列，絕不切斷 `fenced_entry_langs`（如 `decision`）或程式碼 fenced block；切塊與 Profile 規則版本（`CHUNKING_RULE_VERSION = 2`、`PROFILE_RULE_VERSION = 2`）自動反映於 `input_manifest_fingerprint`。
+
+### 11.5 可逆精簡查詢格式（`compact_format`、`source_table`、`sources_ref`、`--compact`）
+
+- 啟用 `service.query(..., compact=True)`、`rag.py query --compact` 或 MCP `rag_query` `compact=true`（實作於 `ragcore/compact.py`）時，輸出頂層 `compact_format: 1` 與依首次出現順序編號的 `source_table`，將每筆命中的 `sources` 替換為整數索引 `sources_ref`，保留 `hits` 順序與其餘欄位不變。
+- 精簡輸出經 `expand_compact_query_result` 還原後，其 `canonical_json` 與預設未精簡輸出逐位元組 100% 相同。
+- `compact=True` 不可與 `mode="preview"` 併用（違規回傳 `USAGE_ERROR`，exit `64`）。
+
+### 11.6 精確識別碼查詢與兩階段預覽展開（`lookup_chunks`、`chunk_ids`、`--entry-id`、`preview_chars`、`expand_fingerprint`、`expected_fingerprint`）
+
+- `StorageBackend.lookup_chunks(project, *, doc_id=None, chunk_id=None, entry_id=None, chunk_ids=None)` 為具預設實作之非抽象方法（§4 六個抽象方法簽名維持不變）。
+- 精確 ID 查詢（`doc_id`、`chunk_id`、`chunk_ids`、`entry_id`；CLI `--doc-id`、可重複 `--chunk-id`、`--entry-id`）強制要求指定 `project`（`--project`）以確保跨專案同 ID 隔離，且不可與非空 `text` 混用，亦不可同時傳入 `chunk_id` 與 `chunk_ids`。
+- `mode="preview"`（選填 `preview_chars`，正整數，預設 `160`）：頂層與每筆命中強制標記 `citable: false`，回傳截斷 `preview`、`truncated`、`snippet_chars`、`source_count`，保留全部 `warnings`、狀態、取代關係與 `index`（含 `input_manifest_fingerprint`），並於頂層提供 `expand_fingerprint`。
+- `mode="expand"`（必填 `project`、精確 ID 與 `expected_fingerprint`）：展開前核對索引版本指紋；若索引重建（包含正文或 `status`／`sources`／`supersedes`／Profile 政策變更）導致指紋漂移，立即以 `INDEX_UNAVAILABLE`（exit `2`）拒絕。
+- **舊版索引降級限制**：讀取缺少 `input_manifest_fingerprint` 欄位之舊版索引（舊索引）時，`expand_fingerprint` 與 `mode="expand"` 相容退回比對片段文字 `index.fingerprint`；此時若僅以舊版格式變更中繼資料而未改動 chunk 正文，片段文字 `fingerprint` 無法反映純中繼資料漂移。建議對舊版索引執行一次 `rag.py index` 重建以寫入完整 `input_manifest_fingerprint`。
+
+### 11.7 CLI 與唯讀 MCP 選用參數對照
+
+- **CLI 選用旗標**（預設省略時行為不變）：
+  - `rag.py index --db DB --corpus <profile>:<root> [--include-manifest]`
+  - `rag.py query --db DB [--text TEXT] [--doc-id ID] [--chunk-id CID ...] [--entry-id EID] [--project P] [--compact] [--mode preview|expand] [--preview-chars N] [--expected-fingerprint FP]`（使用精確 ID 查詢或 `--mode expand` 時可省略 `--text`）
+  - `rag.py verify --db DB [--doc-id ID] [--project P] [--citation-eligibility] [--check-stale --corpus <profile>:<root> ...]`
+  - `teamwork/tw_adapter.py builder|auditor [--strict-citation] ...`
+- **唯讀 MCP（`rag_mcp.py`）**：維持固定兩工具（`rag_query`、`rag_verify`）、`annotations.readOnlyHint = true` 與 `additionalProperties: false`：
+  - `rag_query` 選用欄位：`compact`、`doc_id`、`chunk_id`、`chunk_ids`、`entry_id`、`mode`、`preview_chars`、`expected_fingerprint`。
+  - `rag_verify` 選用欄位：`include_citation_eligibility`、`check_stale`、`corpora`。

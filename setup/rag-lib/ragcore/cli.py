@@ -197,6 +197,13 @@ def build_parser(sensitive_paths: Sequence[str] = ()) -> argparse.ArgumentParser
         required=True,
         help="Corpus pair `<profile>:<root>` (repeatable).",
     )
+    p_index.add_argument(
+        "--include-manifest",
+        dest="include_manifest",
+        action="store_true",
+        default=False,
+        help="Include input_manifest_fingerprint in the index summary output.",
+    )
 
     p_query = sub.add_parser(
         "query",
@@ -210,8 +217,9 @@ def build_parser(sensitive_paths: Sequence[str] = ()) -> argparse.ArgumentParser
     )
     p_query.add_argument(
         "--text",
-        required=True,
-        help="Search query text (required).",
+        required=False,
+        default=None,
+        help="Search query text (required unless exact ID or --mode expand is used).",
     )
     p_query.add_argument("--project", default=None, help="Filter by project ID.")
     p_query.add_argument("--status", default=None, help="Filter by effective status.")
@@ -245,6 +253,53 @@ def build_parser(sensitive_paths: Sequence[str] = ()) -> argparse.ArgumentParser
         default=None,
         help="Override git repository path for snapshot verification.",
     )
+    p_query.add_argument(
+        "--compact",
+        action="store_true",
+        default=False,
+        help="Return reversible compact query format deduplicating repeated sources.",
+    )
+    p_query.add_argument(
+        "--doc-id",
+        dest="doc_id",
+        default=None,
+        help="Exact document ID lookup (requires --project).",
+    )
+    p_query.add_argument(
+        "--chunk-id",
+        dest="chunk_ids_raw",
+        action="append",
+        default=None,
+        help="Exact chunk ID lookup (repeatable; requires --project).",
+    )
+    p_query.add_argument(
+        "--entry-id",
+        dest="entry_id",
+        default=None,
+        help="Exact fenced-entry ID lookup (requires --project).",
+    )
+    p_query.add_argument(
+        "--mode",
+        default=None,
+        help="Optional two-stage retrieval mode ('preview' or 'expand').",
+    )
+    p_query.add_argument(
+        "--preview-chars",
+        dest="preview_chars",
+        type=int,
+        default=None,
+        help="Maximum preview snippet character length when --mode preview is set.",
+    )
+    p_query.add_argument(
+        "--expected-fingerprint",
+        dest="expected_fingerprint",
+        default=None,
+        help=(
+            "Expected expand_fingerprint from preview "
+            "(index.input_manifest_fingerprint, or index.fingerprint for legacy indexes) "
+            "required when --mode expand is set."
+        ),
+    )
 
     p_verify = sub.add_parser(
         "verify",
@@ -275,6 +330,26 @@ def build_parser(sensitive_paths: Sequence[str] = ()) -> argparse.ArgumentParser
         default=None,
         help="Override git repository path for snapshot verification.",
     )
+    p_verify.add_argument(
+        "--check-stale",
+        dest="check_stale",
+        action="store_true",
+        default=False,
+        help="Check whether the index is stale relative to --corpus inputs (read-only).",
+    )
+    p_verify.add_argument(
+        "--corpus",
+        action="append",
+        default=None,
+        help="Corpus pair `<profile>:<root>` (repeatable, used with --check-stale).",
+    )
+    p_verify.add_argument(
+        "--citation-eligibility",
+        dest="include_citation_eligibility",
+        action="store_true",
+        default=False,
+        help="Include structured citation eligibility and entry-level verification.",
+    )
 
     return parser
 
@@ -285,12 +360,43 @@ def _cmd_index(args: argparse.Namespace) -> int:
         profile_spec, root = parse_corpus_spec(spec)
         prof = load_profile(profile_spec)
         corpora.append((prof, root))
-    summary = indexer.build_index(args.db, corpora)
+    summary = indexer.build_index(
+        args.db,
+        corpora,
+        include_manifest=bool(args.include_manifest),
+    )
     sys.stdout.write(canonical_json(summary) + "\n")
     return EXIT_OK
 
 
 def _cmd_query(args: argparse.Namespace) -> int:
+    if args.limit < 0:
+        raise RagError(ERR_USAGE_ERROR, "--limit must be non-negative")
+
+    raw_chunk_ids = args.chunk_ids_raw
+    if raw_chunk_ids is None:
+        chunk_id: str | None = None
+        chunk_ids: list[str] | None = None
+    elif len(raw_chunk_ids) == 1:
+        chunk_id = raw_chunk_ids[0]
+        chunk_ids = None
+    else:
+        chunk_id = None
+        chunk_ids = list(raw_chunk_ids)
+
+    has_exact_id = any(
+        v is not None for v in (args.doc_id, chunk_id, chunk_ids, args.entry_id)
+    )
+    if args.text is None and not has_exact_id and args.mode != "expand":
+        raise RagError(ERR_USAGE_ERROR, "missing required argument: --text")
+
+    if args.preview_chars is not None and args.mode != "preview":
+        raise RagError(
+            ERR_USAGE_ERROR, "--preview-chars is only valid with --mode preview"
+        )
+    preview_chars = 160 if args.preview_chars is None else args.preview_chars
+    text_arg = "" if args.text is None else args.text
+
     filters: dict[str, Any] = {
         "project": args.project,
         "status": args.status,
@@ -299,18 +405,33 @@ def _cmd_query(args: argparse.Namespace) -> int:
     }
     result = service.query(
         args.db,
-        args.text,
+        text_arg,
         filters=filters,
         limit=args.limit,
         docs_path=args.docs_path,
         repo_path=args.repo_path,
         read_only=True,
+        compact=bool(args.compact),
+        doc_id=args.doc_id,
+        chunk_id=chunk_id,
+        chunk_ids=chunk_ids,
+        entry_id=args.entry_id,
+        mode=args.mode,
+        preview_chars=preview_chars,
+        expected_fingerprint=args.expected_fingerprint,
     )
     sys.stdout.write(canonical_json(result) + "\n")
     return EXIT_OK
 
 
 def _cmd_verify(args: argparse.Namespace) -> int:
+    if args.corpus and not args.check_stale:
+        raise RagError(ERR_USAGE_ERROR, "--corpus is only valid with --check-stale")
+    if args.check_stale and not args.corpus:
+        raise RagError(
+            ERR_USAGE_ERROR,
+            "--check-stale requires at least one --corpus <profile>:<root>",
+        )
     result = service.verify(
         args.db,
         doc_id=args.doc_id,
@@ -318,7 +439,25 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         docs_path=args.docs_path,
         repo_path=args.repo_path,
         read_only=True,
+        include_citation_eligibility=bool(args.include_citation_eligibility),
     )
+    if args.check_stale:
+        corpora = [
+            (load_profile(profile_spec), root)
+            for profile_spec, root in (parse_corpus_spec(spec) for spec in args.corpus)
+        ]
+        st = service.check_stale(args.db, corpora, read_only=True)
+        result["index"] = st["index"]
+        result["staleness"] = {
+            "stale": st["stale"],
+            "reasons": st["reasons"],
+            "stored_input_manifest_fingerprint": st[
+                "stored_input_manifest_fingerprint"
+            ],
+            "current_input_manifest_fingerprint": st[
+                "current_input_manifest_fingerprint"
+            ],
+        }
     sys.stdout.write(canonical_json(result) + "\n")
     return EXIT_VERIFY_FAILED if result.get("has_violation") else EXIT_OK
 
