@@ -4,7 +4,7 @@
 - 測試清單路徑：`docs/acceptance/rag-harness-opt.tests.md`
 - 核准紀錄路徑（紀錄分支 `workflow-records`）：`rag-harness-opt/acceptance-approval-v1.md`
 - 執行策略：`p1` 至 `p6` 全程循序執行，避免 `setup/rag-lib/ragcore/service.py`、`setup/rag-lib/ragcore/contracts.py`、儲存後端與 `docs/acceptance/rag-harness-opt.tests.md` 發生平行合併衝突。
-- 分階段驗收與最終 4.6／4.7 驗收界線：`v1` 規格一次定義 `p1`–`p6` 共 13 個案例；在 `p1`–`p5` 各中間階段完成合併（4.5）後的 4.6 階段整合驗證執行全套 `run_rag_all.sh`、`ac_trace.py --verify-chain` 與截至該階段已實作案例之 `ac_trace.py --run --cases`（明確標註僅為中間階段累計檢查，不替代最終完整驗收）；待 `p6` 補齊全部 13 個案例合併後，於 `p6` 的 4.6 以及合併回 `main` 前的 4.7 執行不帶 `--cases` 與 `--regression` 的完整 `ac_trace.py --run` 加上 `ac_trace.py --verify-chain`。
+- 分階段驗收與最終 4.6／4.7 驗收界線（經使用者明確授權留存於 `workflow-records:rag-harness-opt/workflow-override-4.6.md`）：`v1` 規格一次定義 `p1`–`p6` 共 13 個案例；各階段 4.3 以 `ac_trace.py --run --cases` 產出階段部分驗收報告供 4.4 核對，不在 4.6／4.7 使用 `--cases` 或 `--regression`；`p1`–`p5` 中間階段 4.6 執行 `run_rag_all.sh`、`audit_hygiene.py --root .` 與 `ac_trace.py --verify-chain`（並於 `chore(verify)` 如實註明未驗證後續案例）；待 `p6` 補齊全部 13 個案例合併後，於 `p6` 的 4.6 以及合併回 `main` 前的 4.7 執行不帶 `--cases` 與 `--regression` 的完整 `ac_trace.py --run` 加上 `ac_trace.py --verify-chain`。
 
 ## 階段切分與責任表
 
