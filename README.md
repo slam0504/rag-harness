@@ -27,7 +27,7 @@ rag-harness/
 │   │   ├── rag_mcp.py      # 唯讀 stdio MCP Server 入口
 │   │   └── rag_draft.py    # 草稿檢核與暫存區寫入 CLI
 │   └── tests/              # 安裝器與 workflow 相容性測試（test_install.sh、test_workflow_compat.sh）
-└── skills/                 # 三層分離通用 Skill 範本（SKILL.md、shared/ai-operations.md、範本檔）
+└── skills/                 # 三層分離通用 Skill 範本（SKILL.md、shared/ai-operations.md、shared/delegation.md、範本檔）
 ```
 
 ## 快速開始（3 步驟上手）
@@ -57,7 +57,7 @@ python3 setup/rag-lib/rag.py query \
 
 - **識別與掃描範圍**：`profile_version`（`1`）、`project_id`、`display_name`、`knowledge_roots`、`doc_globs`、`exclude_globs`。
 - **文件規範**：`owners`、`doc_id_pattern`、`document_types`、`statuses`、`inactive_statuses`、`approved_status`、`draft_status`、`required_frontmatter`、`hashable_source_kinds`。
-- **選填設定**：`config_binding`（綁定 `~/.rag-harness.json` 欄位）、`chunking`（`max_chars`、`fenced_entry_langs`）、`deny_patterns`、`staging_dir_default`。
+- **選填設定**：`config_binding`（綁定 `~/.rag-harness.json` 欄位）、`chunking`（`max_chars`、`fenced_entry_langs`，以及選用 `"split_tables": true` 預設 `false`，可於超過 `max_chars` 時依資料列切分 GFM 表格並於每片保留表頭與分隔列，且絕不切斷 `decision` `fenced_entry_langs` 或程式碼 fenced block）、`deny_patterns`、`staging_dir_default`。
 
 ### 2. 建立自訂索引
 
@@ -100,14 +100,93 @@ python3 setup/rag-lib/rag_draft.py stage \
 
 護欄碼定義：`W001` frontmatter 解析失敗、`W002` `status` 非精確 `draft`、`W003` 含簽核欄位（`approved_by`／`approved_at`／`approval_ref`）、`W004` 與既有非草稿 `doc_id` 衝突、`W005` 路徑逃逸暫存區、`W006` 落在 `knowledge_roots` 內、`W007` 命中 `deny_patterns`、`W008` 原文頂層鍵重複。
 
+## 進階檢索、唯讀過期偵測與嚴格引用資格（選用擴充）
+
+以下選用旗標預設皆為關閉，未啟用時原有 CLI／MCP 與 `tw_adapter.py` 輸出結構及退出碼完全不變（範例均使用相對路徑或 `~/.local/share/rag-harness/rag.sqlite`）：
+
+### 1. 建置輸出清單與唯讀過期偵測（`--include-manifest`、`--check-stale`）
+
+```bash
+# 建置索引並於摘要輸出 input_manifest_fingerprint（索引 meta 同時寫入 input_manifest）
+python3 setup/rag-lib/rag.py index \
+  --db ~/.local/share/rag-harness/rag.sqlite \
+  --corpus starter:examples/knowledge \
+  --include-manifest
+
+# 以純唯讀方式比對現有索引是否與語料／Profile／規則版本過期（不覆寫 DB）
+python3 setup/rag-lib/rag.py verify \
+  --db ~/.local/share/rag-harness/rag.sqlite \
+  --check-stale \
+  --corpus starter:examples/knowledge
+```
+
+> 若舊版索引尚未寫入 `input_manifest_fingerprint`，`--check-stale` 會回報 `stale: true` 與 `["missing_input_manifest"]`，執行一次 `rag.py index` 重建即可補齊。
+
+### 2. 引用資格核對與嚴格門檻（`--citation-eligibility`、`--strict-citation`）
+
+```bash
+# 查詢單一或全部文件／內嵌條目的結構化引用資格（citation_eligibility）
+python3 setup/rag-lib/rag.py verify \
+  --db ~/.local/share/rag-harness/rag.sqlite \
+  --project starter \
+  --doc-id starter-001 \
+  --citation-eligibility
+
+# teamwork-workflow builder／auditor 嚴格攔截未核准條目或來源異常引用（失敗回傳 exit 1）
+python3 setup/rag-lib/teamwork/tw_adapter.py builder \
+  --db ~/.local/share/rag-harness/rag.sqlite \
+  --project starter \
+  --doc-id starter-001 \
+  --strict-citation
+
+python3 setup/rag-lib/teamwork/tw_adapter.py auditor \
+  --db ~/.local/share/rag-harness/rag.sqlite \
+  --project starter \
+  --report path/to/audit-report.md \
+  --strict-citation
+```
+
+### 3. 可逆精簡輸出、精確識別碼查詢與兩階段預覽展開
+
+```bash
+# 可逆精簡查詢格式（以 source_table + sources_ref 去重重複來源陣列）
+python3 setup/rag-lib/rag.py query \
+  --db ~/.local/share/rag-harness/rag.sqlite \
+  --text "FTS5" \
+  --compact
+
+# 階段一：精確 ID 查詢或關鍵字查詢搭配 preview 模式（強制標記 citable: false 並回傳 expand_fingerprint）
+python3 setup/rag-lib/rag.py query \
+  --db ~/.local/share/rag-harness/rag.sqlite \
+  --project starter \
+  --doc-id starter-001 \
+  --mode preview \
+  --preview-chars 160
+
+# 階段二：以 preview 取得之 expand_fingerprint 執行精確識別碼展開（支援 --doc-id / --chunk-id / --entry-id）
+python3 setup/rag-lib/rag.py query \
+  --db ~/.local/share/rag-harness/rag.sqlite \
+  --project starter \
+  --entry-id starter-dec-001 \
+  --mode expand \
+  --expected-fingerprint "<expand_fingerprint>"
+
+python3 setup/rag-lib/rag.py query \
+  --db ~/.local/share/rag-harness/rag.sqlite \
+  --project starter \
+  --chunk-id "starter:starter-001#0" \
+  --mode expand \
+  --expected-fingerprint "<expand_fingerprint>"
+```
+
 ## 通用 Skill 範本客製與安裝／驗證／安全移除
 
 ### 三層分離結構與客製
 
 `skills/` 採用嚴格三層設計（規範見 `skills/README.md`）：
 
-1. **Router 層（`skills/SKILL.md`）**：讀取 `~/.rag-harness.json`、處理離線與查詢驗證入口，以及依 Catalog 執行三步交接。
-2. **跨任務憲章層（`skills/shared/ai-operations.md`）**：定義資源控管、Working Brief、回寫防護與來源雜湊核對紀律。
+1. **Router 層（`skills/SKILL.md`）**：讀取 `~/.rag-harness.json`、處理離線與查詢驗證入口（依需求以 `rag_verify` 定向核對必要引用），以及依 Catalog 執行三步交接。
+2. **跨任務憲章層（`skills/shared/ai-operations.md` 及按需 `skills/shared/delegation.md`）**：`skills/shared/ai-operations.md` 定義資源控管、Working Brief、回寫防護與按需來源雜湊核對紀律；多代理委派規範則獨立拆至按需讀取的 `skills/shared/delegation.md`，以縮減單一代理常駐脈絡字元數（`setup/install.sh --check` 會驗證 `skills/shared/*.md` 相對路徑引用存在性與 `realpath` 範圍邊界）。
 3. **Sub-skill 層**：複製 `skills/_skill-template.md` 撰寫任務 SOP，或複製 `skills/_placeholder-template.md` 建立尚未就緒階段的占位檔（保留 `PHASE_NOT_AVAILABLE` 標記），再註冊至 `skills/SKILL.md` 的 Catalog 表。
 
 ### 安裝與結構驗證
