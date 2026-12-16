@@ -10,3 +10,6 @@
 | RHO_S03_2 | test_rag_citation.TestRagCitationEligibility::test_RHO_S03_2_tw_adapter_default_compat_and_strict_citation_mode | setup/rag-lib/tests/test_rag_citation.py |
 | RHO_S04_1 | test_rag_cjk.TestRagCjkAndTableChunking::test_RHO_S04_1_cjk_phrase_and_same_row_boost_preserves_and_recall_deterministically | setup/rag-lib/tests/test_rag_cjk.py |
 | RHO_S04_2 | test_rag_cjk.TestRagCjkAndTableChunking::test_RHO_S04_2_opt_in_oversized_table_chunking_preserves_headers_and_fences | setup/rag-lib/tests/test_rag_cjk.py |
+| RHO_S05_1 | test_rag_compact.TestRagCompactFormat::test_RHO_S05_1_compact_query_deduplicates_interleaved_sources_and_roundtrips_byte_for_byte | setup/rag-lib/tests/test_rag_compact.py |
+| RHO_S06_1 | test_rag_lookup.TestRagExactLookupAndTwoStage::test_RHO_S06_1_exact_id_lookup_project_isolation_and_preview_expand_drift_guard | setup/rag-lib/tests/test_rag_lookup.py |
+| RHO_S06_2 | test_rag_lookup.TestRagExactLookupAndTwoStage::test_RHO_S06_2_cli_and_readonly_mcp_optional_params_baseline_and_error_handling | setup/rag-lib/tests/test_rag_lookup.py |

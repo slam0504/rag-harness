@@ -9,10 +9,11 @@ import os
 import sqlite3
 from typing import Any
 
-from ragcore import contracts, indexer, provenance, retriever, sourceverify
+from ragcore import compact as compact_mod, contracts, indexer, provenance, retriever, sourceverify
 from ragcore.contracts import (
     CHUNK_KIND_FENCED_ENTRY,
     ERR_INDEX_UNAVAILABLE,
+    ERR_USAGE_ERROR,
     SCHEMA_VERSION,
     STATE_LINES_OUT_OF_RANGE,
     STATE_SOURCE_HASH_MISMATCH,
@@ -139,6 +140,27 @@ class _CaptureRawHitsBackend(StorageBackend):
     ) -> list[RawHit]:
         hits = self._target.search(
             tokens, filters, limit, query_vector=query_vector
+        )
+        for hit in hits:
+            attrs = dict(hit.attrs) if isinstance(hit.attrs, Mapping) else {}
+            self.captured[hit.chunk_id] = (hit.kind, attrs)
+        return hits
+
+    def lookup_chunks(
+        self,
+        project: str,
+        *,
+        doc_id: str | None = None,
+        chunk_id: str | None = None,
+        entry_id: str | None = None,
+        chunk_ids: Sequence[str] | None = None,
+    ) -> list[RawHit]:
+        hits = self._target.lookup_chunks(
+            project,
+            doc_id=doc_id,
+            chunk_id=chunk_id,
+            entry_id=entry_id,
+            chunk_ids=chunk_ids,
         )
         for hit in hits:
             attrs = dict(hit.attrs) if isinstance(hit.attrs, Mapping) else {}
@@ -299,6 +321,14 @@ def _verify_entry_sources(
     return entry_ver
 
 
+def _resolve_expand_version_fingerprint(meta_dict: Mapping[str, Any]) -> str:
+    """Return full input manifest fingerprint when available, else legacy chunk fingerprint."""
+    manifest_fp = meta_dict.get("input_manifest_fingerprint")
+    if isinstance(manifest_fp, str) and manifest_fp.strip():
+        return manifest_fp.strip()
+    return str(meta_dict.get("fingerprint", ""))
+
+
 def _build_index_info(
     meta_dict: Mapping[str, Any],
     docs: Sequence[Mapping[str, Any]] = (),
@@ -449,9 +479,143 @@ def _list_fenced_entries(
     return []
 
 
+def _validate_query_options(
+    *,
+    text: str,
+    filters: dict[str, Any] | None,
+    compact: bool,
+    doc_id: str | None,
+    chunk_id: str | None,
+    chunk_ids: Sequence[str] | None,
+    entry_id: str | None,
+    mode: str | None,
+    preview_chars: int,
+    expected_fingerprint: str | None,
+) -> tuple[list[str] | None, bool]:
+    if not isinstance(compact, bool):
+        raise RagError(ERR_USAGE_ERROR, "compact must be a boolean")
+    if mode is not None:
+        if not isinstance(mode, str) or mode not in ("preview", "expand"):
+            raise RagError(ERR_USAGE_ERROR, "mode must be 'preview' or 'expand'")
+    if isinstance(preview_chars, bool) or not isinstance(preview_chars, int) or preview_chars < 1:
+        raise RagError(ERR_USAGE_ERROR, "preview_chars must be a positive integer")
+    if mode == "preview" and compact:
+        raise RagError(
+            ERR_USAGE_ERROR, "compact format cannot be combined with preview mode"
+        )
+
+    for opt_name, opt_val in (
+        ("doc_id", doc_id),
+        ("chunk_id", chunk_id),
+        ("entry_id", entry_id),
+    ):
+        if opt_val is not None:
+            if not isinstance(opt_val, str) or not opt_val.strip():
+                raise RagError(ERR_USAGE_ERROR, f"{opt_name} must be a non-empty string")
+
+    normalized_chunk_ids: list[str] | None = None
+    if chunk_ids is not None:
+        if isinstance(chunk_ids, (str, bytes)) or not isinstance(chunk_ids, Sequence):
+            raise RagError(
+                ERR_USAGE_ERROR, "chunk_ids must be a sequence of non-empty strings"
+            )
+        dedup: list[str] = []
+        seen: set[str] = set()
+        for item in chunk_ids:
+            if not isinstance(item, str) or not item.strip():
+                raise RagError(
+                    ERR_USAGE_ERROR, "chunk_ids elements must be non-empty strings"
+                )
+            if item not in seen:
+                seen.add(item)
+                dedup.append(item)
+        if not dedup:
+            raise RagError(ERR_USAGE_ERROR, "chunk_ids must not be empty")
+        normalized_chunk_ids = dedup
+
+    if chunk_id is not None and normalized_chunk_ids is not None:
+        raise RagError(ERR_USAGE_ERROR, "chunk_id and chunk_ids cannot be combined")
+
+    has_exact_id = any(
+        v is not None for v in (doc_id, chunk_id, normalized_chunk_ids, entry_id)
+    )
+    if expected_fingerprint is not None and mode != "expand":
+        raise RagError(
+            ERR_USAGE_ERROR, "expected_fingerprint is only valid with mode='expand'"
+        )
+    if mode == "expand":
+        if not isinstance(expected_fingerprint, str) or not expected_fingerprint.strip():
+            raise RagError(
+                ERR_USAGE_ERROR,
+                "expected_fingerprint is required when mode='expand'",
+            )
+        if not has_exact_id:
+            raise RagError(
+                ERR_USAGE_ERROR,
+                "exact ID (doc_id, chunk_id, chunk_ids, or entry_id) is required when mode='expand'",
+            )
+        if isinstance(text, str) and text.strip():
+            raise RagError(
+                ERR_USAGE_ERROR, "text cannot be combined with mode='expand'"
+            )
+    if has_exact_id and isinstance(text, str) and text.strip():
+        raise RagError(
+            ERR_USAGE_ERROR, "text cannot be combined with exact ID lookup"
+        )
+
+    if has_exact_id or mode == "expand":
+        proj = filters.get("project") if isinstance(filters, Mapping) else None
+        if not isinstance(proj, str) or not proj.strip():
+            raise RagError(
+                ERR_USAGE_ERROR,
+                "project filter is required for exact ID lookup or expand",
+            )
+
+    return normalized_chunk_ids, has_exact_id
+
+
+def _format_preview_hit(
+    hit: Mapping[str, Any],
+    *,
+    preview_chars: int,
+    source_count: int,
+    hit_warnings: list[dict[str, str]],
+) -> dict[str, Any]:
+    full_snippet = str(hit.get("snippet") or "")
+    is_truncated = len(full_snippet) > preview_chars
+    if is_truncated:
+        if preview_chars > 3:
+            preview_text = full_snippet[: preview_chars - 3] + "..."
+        else:
+            preview_text = full_snippet[:preview_chars]
+    else:
+        preview_text = full_snippet
+
+    return {
+        "rank": hit["rank"],
+        "project": hit["project"],
+        "doc_id": hit["doc_id"],
+        "chunk_id": hit["chunk_id"],
+        "title": hit["title"],
+        "path": hit["path"],
+        "document_type": hit["document_type"],
+        "status": hit["status"],
+        "presentation": hit["presentation"],
+        "supersedes": hit["supersedes"],
+        "superseded_by": hit["superseded_by"],
+        "verification_state": hit["verification_state"],
+        "citable": False,
+        "preview": preview_text,
+        "truncated": is_truncated,
+        "snippet_chars": len(full_snippet),
+        "source_count": source_count,
+        "warnings": hit_warnings,
+    }
+
+
 def query(
     db_path: str | StorageBackend | None,
-    text: str,
+    text: str = "",
     filters: dict[str, Any] | None = None,
     limit: int = 10,
     docs_path: str | None = None,
@@ -459,48 +623,94 @@ def query(
     read_only: bool = True,
     embedder: EmbeddingProvider | None = None,
     backend: StorageBackend | None = None,
+    *,
+    compact: bool = False,
+    doc_id: str | None = None,
+    chunk_id: str | None = None,
+    chunk_ids: Sequence[str] | None = None,
+    entry_id: str | None = None,
+    mode: str | None = None,
+    preview_chars: int = 160,
+    expected_fingerprint: str | None = None,
 ) -> dict[str, Any]:
     """Query an index database or backend and enrich every hit with provenance checks."""
+    normalized_chunk_ids, has_exact_id = _validate_query_options(
+        text=text,
+        filters=filters,
+        compact=compact,
+        doc_id=doc_id,
+        chunk_id=chunk_id,
+        chunk_ids=chunk_ids,
+        entry_id=entry_id,
+        mode=mode,
+        preview_chars=preview_chars,
+        expected_fingerprint=expected_fingerprint,
+    )
+
     active_backend, owns_backend, label = _open_backend(
         db_path, read_only=read_only, backend=backend
     )
     try:
         git_cache = sourceverify.GitSnapshotCache()
+        if isinstance(limit, bool) or not isinstance(limit, int):
+            raise RagError(ERR_USAGE_ERROR, "limit must be an integer")
         meta_dict = _validate_backend_meta(active_backend, active_backend.meta(), label)
+        if mode == "expand":
+            actual_fp = _resolve_expand_version_fingerprint(meta_dict)
+            if actual_fp != expected_fingerprint:
+                raise RagError(
+                    ERR_INDEX_UNAVAILABLE,
+                    f"index fingerprint mismatch: expected {expected_fingerprint}, got {actual_fp}",
+                )
+
         raw_profiles_meta = meta_dict.get("profiles_meta")
         profiles_meta: Mapping[str, Any] = (
             raw_profiles_meta if isinstance(raw_profiles_meta, Mapping) else {}
         )
 
         capture_backend = _CaptureRawHitsBackend(active_backend)
-        result = retriever.retrieve(
-            capture_backend,
-            text,
-            filters=filters,
-            limit=limit,
-            embedder=embedder,
-        )
+        if has_exact_id:
+            result = retriever.retrieve_by_ids(
+                capture_backend,
+                query_text=("" if text is None else str(text)),
+                filters=filters,
+                limit=limit,
+                doc_id=doc_id,
+                chunk_id=chunk_id,
+                chunk_ids=normalized_chunk_ids,
+                entry_id=entry_id,
+                bypass_inactive_filter=True,
+            )
+        else:
+            result = retriever.retrieve(
+                capture_backend,
+                text,
+                filters=filters,
+                limit=limit,
+                embedder=embedder,
+            )
 
         path_cache: dict[str, tuple[str | None, str | None]] = {}
         doc_cache: dict[tuple[str, str], dict[str, Any] | None] = {}
         warnings_raw: list[dict[str, str]] = []
+        preview_hits: list[dict[str, Any]] = []
 
         for hit in result.get("hits", ()):
             project = str(hit.get("project") or "")
-            doc_id = str(hit.get("doc_id") or "")
-            chunk_id = str(hit.get("chunk_id") or "")
+            doc_id_val = str(hit.get("doc_id") or "")
+            chunk_id_val = str(hit.get("chunk_id") or "")
 
             resolved_docs, resolved_repo = _resolve_paths_for_project(
                 project, profiles_meta, docs_path, repo_path, path_cache
             )
 
-            doc_key = (project, doc_id)
+            doc_key = (project, doc_id_val)
             if doc_key not in doc_cache:
-                fetched = active_backend.get_document(project, doc_id)
+                fetched = active_backend.get_document(project, doc_id_val)
                 doc_cache[doc_key] = fetched if isinstance(fetched, dict) else None
             stored_doc = doc_cache[doc_key]
 
-            chunk_info = capture_backend.captured.get(chunk_id)
+            chunk_info = capture_backend.captured.get(chunk_id_val)
             source_ids: list[str] | None = None
             doc_for_verify: Mapping[str, Any]
 
@@ -511,7 +721,7 @@ def query(
                     if stored_doc is not None
                     else {
                         "project": project,
-                        "doc_id": doc_id,
+                        "doc_id": doc_id_val,
                         "sources": hit.get("sources") or [],
                     }
                 )
@@ -532,7 +742,7 @@ def query(
                     if stored_doc is not None
                     else {
                         "project": project,
-                        "doc_id": doc_id,
+                        "doc_id": doc_id_val,
                         "sources": hit.get("sources") or [],
                     }
                 )
@@ -554,7 +764,33 @@ def query(
             hit["verification_state"] = ver["verification_state"]
             warnings_raw.extend(ver["warnings"])
 
+            if mode == "preview":
+                hit_warnings = _dedupe_sort_warnings(ver["warnings"])
+                preview_hits.append(
+                    _format_preview_hit(
+                        hit,
+                        preview_chars=preview_chars,
+                        source_count=len(ver["sources"]),
+                        hit_warnings=hit_warnings,
+                    )
+                )
+
+        if mode == "preview":
+            result["mode"] = "preview"
+            result["citable"] = False
+            result["index"]["input_manifest_fingerprint"] = meta_dict.get(
+                "input_manifest_fingerprint"
+            )
+            result["expand_fingerprint"] = _resolve_expand_version_fingerprint(
+                meta_dict
+            )
+            result["hits"] = preview_hits
+        elif mode == "expand":
+            result["mode"] = "expand"
+
         result["warnings"] = _dedupe_sort_warnings(warnings_raw)
+        if compact:
+            return compact_mod.compact_query_result(result)
         return result
     finally:
         git_cache.clear()

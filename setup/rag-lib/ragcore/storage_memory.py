@@ -246,6 +246,57 @@ class InMemoryBackend(StorageBackend):
         hits.sort(key=raw_hit_sort_key)
         return hits[: int(limit)]
 
+    def lookup_chunks(
+        self,
+        project: str,
+        *,
+        doc_id: str | None = None,
+        chunk_id: str | None = None,
+        entry_id: str | None = None,
+        chunk_ids: Sequence[str] | None = None,
+    ) -> list[RawHit]:
+        """Lookup indexed chunks by exact identifiers scoped to `project` without tokenization."""
+        if not isinstance(project, str) or not project:
+            return []
+        chunk_id_set: set[str] | None = None
+        if chunk_ids is not None:
+            chunk_id_set = {str(cid) for cid in chunk_ids}
+            if not chunk_id_set:
+                return []
+
+        hits: list[RawHit] = []
+        for item in self._chunks:
+            if item.project != project:
+                continue
+            if (item.project, item.chunk.doc_id) not in self._docs:
+                continue
+            if doc_id is not None and item.chunk.doc_id != doc_id:
+                continue
+            if chunk_id is not None and item.chunk.chunk_id != chunk_id:
+                continue
+            if chunk_id_set is not None and item.chunk.chunk_id not in chunk_id_set:
+                continue
+            if entry_id is not None:
+                if item.chunk.kind != "fenced-entry":
+                    continue
+                if (item.chunk.attrs.get("id") or item.chunk.attrs.get("entry_id")) != entry_id:
+                    continue
+            hits.append(
+                RawHit(
+                    score=1.0,
+                    project=item.project,
+                    doc_id=item.chunk.doc_id,
+                    ord=item.chunk.ord,
+                    chunk_id=item.chunk.chunk_id,
+                    kind=item.chunk.kind,
+                    heading=item.chunk.heading,
+                    text=item.chunk.text,
+                    attrs=copy.deepcopy(item.chunk.attrs),
+                )
+            )
+        hits.sort(key=raw_hit_sort_key)
+        return hits
+
     def get_document(self, project: str, doc_id: str) -> dict[str, Any] | None:
         """Fetch stored document record dict for `(project, doc_id)`, or None."""
         doc = self._docs.get((project, doc_id))

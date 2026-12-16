@@ -537,6 +537,21 @@ class StorageBackend(ABC):
     def close(self) -> None:
         """Release underlying connections or resources."""
 
+    def lookup_chunks(
+        self,
+        project: str,
+        *,
+        doc_id: str | None = None,
+        chunk_id: str | None = None,
+        entry_id: str | None = None,
+        chunk_ids: Sequence[str] | None = None,
+    ) -> list[RawHit]:
+        """Lookup chunks by exact identifiers scoped to `project` without tokenization."""
+        raise RagError(
+            ERR_INDEX_UNAVAILABLE,
+            "storage backend does not support exact chunk lookup",
+        )
+
 
 # ---------------------------------------------------------------------------
 # Canonical JSON serialization (CONTRACTS.md §5)

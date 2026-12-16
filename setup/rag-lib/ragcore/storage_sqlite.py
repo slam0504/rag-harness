@@ -428,6 +428,82 @@ class SqliteFtsStorage(StorageBackend):
         hits.sort(key=raw_hit_sort_key)
         return hits[: int(limit)]
 
+    def lookup_chunks(
+        self,
+        project: str,
+        *,
+        doc_id: str | None = None,
+        chunk_id: str | None = None,
+        entry_id: str | None = None,
+        chunk_ids: Sequence[str] | None = None,
+    ) -> list[RawHit]:
+        """Lookup indexed chunks by exact identifiers scoped to `project` without tokenization."""
+        if not isinstance(project, str) or not project:
+            return []
+        if chunk_ids is not None and len(chunk_ids) == 0:
+            return []
+
+        conn = self._require_conn()
+        where_clauses = ["cm.project = ?"]
+        params: list[Any] = [project]
+
+        if doc_id is not None:
+            where_clauses.append("cm.doc_id = ?")
+            params.append(doc_id)
+        if chunk_id is not None:
+            where_clauses.append("cm.chunk_id = ?")
+            params.append(chunk_id)
+        if chunk_ids is not None:
+            dedup_ids = list(dict.fromkeys(str(cid) for cid in chunk_ids))
+            if not dedup_ids:
+                return []
+            placeholders = ", ".join("?" for _ in dedup_ids)
+            where_clauses.append(f"cm.chunk_id IN ({placeholders})")
+            params.extend(dedup_ids)
+        if entry_id is not None:
+            where_clauses.append("cm.kind = 'fenced-entry'")
+
+        sql = (
+            "SELECT "
+            "cm.project, cm.doc_id, cm.ord, cm.chunk_id, "
+            "cm.kind, cm.heading, cm.text, cm.attrs_json "
+            "FROM chunk_meta AS cm "
+            "JOIN docs AS d ON d.project = cm.project AND d.doc_id = cm.doc_id "
+            f"WHERE {' AND '.join(where_clauses)} "
+            "ORDER BY cm.project ASC, cm.doc_id ASC, cm.ord ASC"
+        )
+        try:
+            rows = conn.execute(sql, params).fetchall()
+        except sqlite3.DatabaseError as exc:
+            raise RagError(
+                ERR_INDEX_UNAVAILABLE,
+                f"index lookup failed: {_safe_label(self._db_path)}",
+            ) from exc
+
+        hits: list[RawHit] = []
+        for row in rows:
+            attrs = json.loads(row["attrs_json"])
+            if entry_id is not None:
+                if not isinstance(attrs, Mapping):
+                    continue
+                if (attrs.get("id") or attrs.get("entry_id")) != entry_id:
+                    continue
+            hits.append(
+                RawHit(
+                    score=1.0,
+                    project=row["project"],
+                    doc_id=row["doc_id"],
+                    ord=int(row["ord"]),
+                    chunk_id=row["chunk_id"],
+                    kind=row["kind"],
+                    heading=row["heading"],
+                    text=row["text"],
+                    attrs=attrs if isinstance(attrs, dict) else {},
+                )
+            )
+        hits.sort(key=raw_hit_sort_key)
+        return hits
+
     def get_document(self, project: str, doc_id: str) -> dict[str, Any] | None:
         """Fetch stored document metadata dict for `(project, doc_id)`, or None."""
         conn = self._require_conn()

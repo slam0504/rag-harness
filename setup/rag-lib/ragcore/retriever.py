@@ -285,6 +285,8 @@ def _enrich_and_filter_hits(
     include_inactive: bool,
     limit: int,
     rebuild_missing_supersede: bool = True,
+    document_type_filter: str | None = None,
+    status_filter: str | None = None,
 ) -> list[dict[str, Any]]:
     ordered_raw = sorted(raw_hits, key=raw_hit_sort_key)
 
@@ -332,6 +334,11 @@ def _enrich_and_filter_hits(
     hits: list[dict[str, Any]] = []
     for raw_hit in ordered_raw:
         doc = docs_by_key[(raw_hit.project, raw_hit.doc_id)]
+        if (
+            document_type_filter is not None
+            and str(doc.get("document_type", "")) != document_type_filter
+        ):
+            continue
         approved_status, draft_status, inactive_statuses = _project_policy(
             profiles_meta, raw_hit.project
         )
@@ -346,6 +353,8 @@ def _enrich_and_filter_hits(
             chunk_kind=raw_hit.kind,
             chunk_attrs=raw_hit.attrs,
         )
+        if status_filter is not None and eff_status != status_filter:
+            continue
         if not include_inactive and _is_inactive(
             eff_status, superseded_by, inactive_statuses
         ):
@@ -386,6 +395,69 @@ def _enrich_and_filter_hits(
     return hits
 
 
+def _prepare_supersede_context(
+    backend: StorageBackend,
+    meta_dict: Mapping[str, Any],
+    profiles_meta: Mapping[str, Any],
+) -> tuple[
+    dict[tuple[str, str], dict[str, Any]],
+    dict[str, list[dict[str, Any]]],
+    dict[str, dict[str, Any]],
+    int | None,
+    bool,
+]:
+    restored_supersede = _restore_supersede_indexes(meta_dict.get("supersede_index"))
+    if restored_supersede is not None:
+        return {}, {}, restored_supersede, None, False
+    docs_by_key, entries_by_project, total_chunks = _load_corpus_snapshot(backend)
+    supersede_indexes = _build_project_supersede_indexes(
+        docs_by_key, entries_by_project, profiles_meta
+    )
+    return docs_by_key, entries_by_project, supersede_indexes, total_chunks, True
+
+
+def _build_query_response(
+    *,
+    text: str,
+    normalized_filters: dict[str, Any],
+    limit: int,
+    meta_dict: Mapping[str, Any],
+    supersede_indexes: Mapping[str, Any],
+    docs_by_key: Mapping[tuple[str, str], Any],
+    hits: list[dict[str, Any]],
+) -> dict[str, Any]:
+    raw_projects = meta_dict.get("projects")
+    if isinstance(raw_projects, list):
+        projects = sorted(str(p) for p in raw_projects)
+    else:
+        projects = sorted(
+            set(supersede_indexes.keys()) | {proj for proj, _doc_id in docs_by_key}
+        )
+
+    raw_schema_version = meta_dict.get("schema_version")
+    schema_version = (
+        int(raw_schema_version)
+        if isinstance(raw_schema_version, int)
+        and not isinstance(raw_schema_version, bool)
+        else SCHEMA_VERSION
+    )
+
+    return {
+        "query": {
+            "text": text,
+            "filters": normalized_filters,
+            "limit": limit,
+        },
+        "result": RESULT_HITS if hits else RESULT_NO_HITS,
+        "index": {
+            "fingerprint": str(meta_dict.get("fingerprint", "")),
+            "schema_version": schema_version,
+            "projects": projects,
+        },
+        "hits": hits,
+    }
+
+
 def retrieve(
     backend: StorageBackend,
     query_text: str,
@@ -407,19 +479,13 @@ def retrieve(
         raw_profiles_meta if isinstance(raw_profiles_meta, Mapping) else {}
     )
 
-    restored_supersede = _restore_supersede_indexes(meta_dict.get("supersede_index"))
-    if restored_supersede is not None:
-        supersede_indexes = restored_supersede
-        docs_by_key: dict[tuple[str, str], dict[str, Any]] = {}
-        entries_by_project: dict[str, list[dict[str, Any]]] = {}
-        total_chunks: int | None = None
-        rebuild_missing_supersede = False
-    else:
-        docs_by_key, entries_by_project, total_chunks = _load_corpus_snapshot(backend)
-        supersede_indexes = _build_project_supersede_indexes(
-            docs_by_key, entries_by_project, profiles_meta
-        )
-        rebuild_missing_supersede = True
+    (
+        docs_by_key,
+        entries_by_project,
+        supersede_indexes,
+        total_chunks,
+        rebuild_missing_supersede,
+    ) = _prepare_supersede_context(backend, meta_dict, profiles_meta)
 
     tokens = tokenize(text)
     query_vector: list[float] | None = None
@@ -480,32 +546,89 @@ def retrieve(
                     break
                 cand_limit = min(cand_limit * 2, 100000)
 
-    raw_projects = meta_dict.get("projects")
-    if isinstance(raw_projects, list):
-        projects = sorted(str(p) for p in raw_projects)
-    else:
-        projects = sorted(
-            set(supersede_indexes.keys()) | {proj for proj, _doc_id in docs_by_key}
-        )
-
-    raw_schema_version = meta_dict.get("schema_version")
-    schema_version = (
-        int(raw_schema_version)
-        if isinstance(raw_schema_version, int) and not isinstance(raw_schema_version, bool)
-        else SCHEMA_VERSION
+    return _build_query_response(
+        text=text,
+        normalized_filters=normalized_filters,
+        limit=limit,
+        meta_dict=meta_dict,
+        supersede_indexes=supersede_indexes,
+        docs_by_key=docs_by_key,
+        hits=hits,
     )
 
-    return {
-        "query": {
-            "text": text,
-            "filters": normalized_filters,
-            "limit": limit,
-        },
-        "result": RESULT_HITS if hits else RESULT_NO_HITS,
-        "index": {
-            "fingerprint": str(meta_dict.get("fingerprint", "")),
-            "schema_version": schema_version,
-            "projects": projects,
-        },
-        "hits": hits,
-    }
+
+def retrieve_by_ids(
+    backend: StorageBackend,
+    *,
+    query_text: str = "",
+    filters: dict[str, Any] | None = None,
+    limit: int = 10,
+    doc_id: str | None = None,
+    chunk_id: str | None = None,
+    chunk_ids: Sequence[str] | None = None,
+    entry_id: str | None = None,
+    bypass_inactive_filter: bool = False,
+) -> dict[str, Any]:
+    """Lookup chunks by exact identifiers scoped to a project without tokenization."""
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        raise RagError(ERR_USAGE_ERROR, "limit must be an integer")
+    if limit < 0:
+        raise RagError(ERR_USAGE_ERROR, "limit must be non-negative")
+
+    text = "" if query_text is None else str(query_text)
+    normalized_filters = _normalize_filters(filters)
+    project = normalized_filters["project"]
+    if not isinstance(project, str) or not project.strip():
+        raise RagError(ERR_USAGE_ERROR, "project is required for exact ID lookup")
+
+    meta_dict = backend.meta()
+    raw_profiles_meta = meta_dict.get("profiles_meta")
+    profiles_meta: Mapping[str, Any] = (
+        raw_profiles_meta if isinstance(raw_profiles_meta, Mapping) else {}
+    )
+
+    (
+        docs_by_key,
+        entries_by_project,
+        supersede_indexes,
+        _total_chunks,
+        rebuild_missing_supersede,
+    ) = _prepare_supersede_context(backend, meta_dict, profiles_meta)
+
+    hits: list[dict[str, Any]] = []
+    if limit > 0:
+        raw_hits = backend.lookup_chunks(
+            project,
+            doc_id=doc_id,
+            chunk_id=chunk_id,
+            entry_id=entry_id,
+            chunk_ids=chunk_ids,
+        )
+        include_inactive = (
+            True
+            if bypass_inactive_filter
+            else bool(normalized_filters["include_inactive"])
+        )
+        hits = _enrich_and_filter_hits(
+            raw_hits,
+            docs_by_key,
+            entries_by_project,
+            supersede_indexes,
+            profiles_meta,
+            backend,
+            include_inactive=include_inactive,
+            limit=limit,
+            rebuild_missing_supersede=rebuild_missing_supersede,
+            document_type_filter=normalized_filters["document_type"],
+            status_filter=normalized_filters["status"],
+        )
+
+    return _build_query_response(
+        text=text,
+        normalized_filters=normalized_filters,
+        limit=limit,
+        meta_dict=meta_dict,
+        supersede_indexes=supersede_indexes,
+        docs_by_key=docs_by_key,
+        hits=hits,
+    )
