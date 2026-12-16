@@ -8,3 +8,5 @@
 | RHO_S02_2 | test_rag_manifest.TestRagInputManifest::test_RHO_S02_2_legacy_index_without_manifest_and_cli_check_stale_stays_read_only | setup/rag-lib/tests/test_rag_manifest.py |
 | RHO_S03_1 | test_rag_citation.TestRagCitationEligibility::test_RHO_S03_1_verify_citation_eligibility_and_entry_source_isolation | setup/rag-lib/tests/test_rag_citation.py |
 | RHO_S03_2 | test_rag_citation.TestRagCitationEligibility::test_RHO_S03_2_tw_adapter_default_compat_and_strict_citation_mode | setup/rag-lib/tests/test_rag_citation.py |
+| RHO_S04_1 | test_rag_cjk.TestRagCjkAndTableChunking::test_RHO_S04_1_cjk_phrase_and_same_row_boost_preserves_and_recall_deterministically | setup/rag-lib/tests/test_rag_cjk.py |
+| RHO_S04_2 | test_rag_cjk.TestRagCjkAndTableChunking::test_RHO_S04_2_opt_in_oversized_table_chunking_preserves_headers_and_fences | setup/rag-lib/tests/test_rag_cjk.py |

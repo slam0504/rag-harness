@@ -25,7 +25,7 @@ from ragcore.profile import validate_frontmatter, validate_profile
 from . import yamlsubset
 
 CORPUS_PARSER_VERSION: int = 1
-CHUNKING_RULE_VERSION: int = 1
+CHUNKING_RULE_VERSION: int = 2
 
 
 def _match_glob(rel_posix_path: str, pattern: str) -> bool:
@@ -309,6 +309,7 @@ def load_corpus(
     chunk_cfg = profile.get("chunking") or {}
     max_chars = int(chunk_cfg.get("max_chars", 1200))
     fenced_entry_langs = tuple(chunk_cfg.get("fenced_entry_langs") or ())
+    split_tables = bool(chunk_cfg.get("split_tables", False))
 
     documents: list[Document] = []
     chunks: list[Chunk] = []
@@ -320,6 +321,7 @@ def load_corpus(
                 body,
                 max_chars=max_chars,
                 fenced_entry_langs=fenced_entry_langs,
+                split_tables=split_tables,
             )
         )
 

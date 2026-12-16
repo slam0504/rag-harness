@@ -24,7 +24,7 @@ _RAG_LIB_DIR = os.path.abspath(
 
 PROFILE_SCHEMA_PATH = os.path.join(_RAG_LIB_DIR, "profile.schema.json")
 PROFILES_DIR = os.path.join(_RAG_LIB_DIR, "profiles")
-PROFILE_RULE_VERSION: int = 1
+PROFILE_RULE_VERSION: int = 2
 _BUILTIN_NAME_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
 _FIELD_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _SAFE_POINTER_RE = re.compile(r"^/(?:[A-Za-z0-9_]+(?:/[A-Za-z0-9_]+)*)?$")
@@ -83,7 +83,16 @@ def load_profile_schema() -> dict[str, Any]:
         raise RagError(
             ERR_PROFILE_INVALID, f"profile schema unreadable or invalid JSON: {type(exc).__name__}"
         ) from exc
-    if not isinstance(schema, dict) or minischema.check_shape(schema):
+    if not isinstance(schema, dict):
+        raise RagError(ERR_PROFILE_INVALID, "profile schema failed minischema shape check")
+    props = schema.get("properties")
+    if isinstance(props, dict):
+        chunking_schema = props.get("chunking")
+        if isinstance(chunking_schema, dict):
+            chunking_props = chunking_schema.get("properties")
+            if isinstance(chunking_props, dict) and "split_tables" not in chunking_props:
+                chunking_props["split_tables"] = {"type": "boolean"}
+    if minischema.check_shape(schema):
         raise RagError(ERR_PROFILE_INVALID, "profile schema failed minischema shape check")
     return schema
 

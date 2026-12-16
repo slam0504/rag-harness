@@ -8,6 +8,7 @@ import copy
 from dataclasses import dataclass
 import math
 from typing import Any
+import unicodedata
 
 from ragcore.contracts import (
     SCHEMA_VERSION,
@@ -17,7 +18,13 @@ from ragcore.contracts import (
     StorageBackend,
     raw_hit_sort_key,
 )
-from ragcore.tokenize import tokenize
+from ragcore.tokenize import (
+    cjk_phrases_from_tokens,
+    compute_cjk_phrase_boost,
+    compute_cjk_saturated_tf,
+    is_cjk_char,
+    tokenize,
+)
 
 ENGINE_MARKER: str = "rag-harness"
 
@@ -165,6 +172,20 @@ class InMemoryBackend(StorageBackend):
         filter_doc_type = flt.get("document_type")
         exclude_statuses = _normalize_exclude_statuses(flt.get("exclude_statuses"))
 
+        cjk_tokens = list(
+            dict.fromkeys(
+                unicodedata.normalize("NFKC", tok).lower()
+                for tok in clean_tokens
+                if is_cjk_char(tok)
+            )
+        )
+        raw_phrases = flt.get("cjk_phrases")
+        if isinstance(raw_phrases, (list, tuple)):
+            phrases = [p for p in raw_phrases if isinstance(p, str) and p]
+        else:
+            phrases = cjk_phrases_from_tokens(clean_tokens)
+        needs_cjk_boost = (len(cjk_tokens) >= 2) or bool(phrases)
+
         hits: list[RawHit] = []
         for item in self._chunks:
             doc = self._docs.get((item.project, item.chunk.doc_id))
@@ -188,13 +209,18 @@ class InMemoryBackend(StorageBackend):
             if clean_tokens:
                 if not all(tok in item.tf for tok in clean_tokens):
                     continue
-                tf_score = float(sum(item.tf[tok] for tok in clean_tokens))
                 cos = (
                     _cosine_similarity(query_vector, item.vector)
                     if query_vector and item.vector is not None
                     else 0.0
                 )
-                score = tf_score + cos
+                if needs_cjk_boost:
+                    lexical_score = compute_cjk_phrase_boost(
+                        _searchable_chunk_text(item.chunk), phrases, cjk_tokens
+                    ) + compute_cjk_saturated_tf(item.tf, clean_tokens)
+                else:
+                    lexical_score = float(sum(item.tf[tok] for tok in clean_tokens))
+                score = lexical_score + cos
             else:
                 if not query_vector or item.vector is None:
                     continue

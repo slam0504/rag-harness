@@ -21,6 +21,7 @@ from . import yamlsubset
 _HEADING2_RE = re.compile(r"^##(?!#)(?:\s+(.*)|\s*)$")
 _FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 _FENCE_CLOSE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})\s*$")
+_TABLE_SEP_CELL_RE = re.compile(r"^:?-{3,}:?$")
 
 
 def _parse_fence_open(line: str) -> tuple[str, int, str] | None:
@@ -81,11 +82,129 @@ def _pack_prose_atoms(
     return packed
 
 
+def _split_table_row(line: str) -> list[str] | None:
+    """Split a Markdown table row on unescaped `|`, or return None if not a table row."""
+    stripped = line.strip()
+    if not stripped or "|" not in stripped:
+        return None
+    parts: list[str] = []
+    buf: list[str] = []
+    has_unescaped_pipe = False
+    idx = 0
+    length = len(stripped)
+    while idx < length:
+        ch = stripped[idx]
+        if ch == "\\" and idx + 1 < length:
+            buf.append(ch)
+            buf.append(stripped[idx + 1])
+            idx += 2
+            continue
+        if ch == "|":
+            has_unescaped_pipe = True
+            parts.append("".join(buf))
+            buf.clear()
+        else:
+            buf.append(ch)
+        idx += 1
+    parts.append("".join(buf))
+
+    if not has_unescaped_pipe:
+        return None
+    if parts and parts[0] == "":
+        parts = parts[1:]
+    if parts and parts[-1] == "":
+        parts = parts[:-1]
+    if not parts:
+        return None
+    return [cell.strip() for cell in parts]
+
+
+def _extract_table_segments(text: str) -> list[tuple[Any, ...]] | None:
+    """Extract prose and GFM table segments from a paragraph without blank lines."""
+    lines = text.split("\n")
+    segments: list[tuple[Any, ...]] = []
+    prose_buf: list[str] = []
+    found_table = False
+    i = 0
+    total = len(lines)
+
+    while i < total:
+        if i + 2 < total:
+            header_cells = _split_table_row(lines[i])
+            if (
+                header_cells is not None
+                and len(header_cells) >= 1
+                and not all(_TABLE_SEP_CELL_RE.match(c) for c in header_cells)
+            ):
+                sep_cells = _split_table_row(lines[i + 1])
+                if (
+                    sep_cells is not None
+                    and len(sep_cells) == len(header_cells)
+                    and all(_TABLE_SEP_CELL_RE.match(c) for c in sep_cells)
+                ):
+                    j = i + 2
+                    while j < total and _split_table_row(lines[j]) is not None:
+                        j += 1
+                    if j > i + 2:
+                        found_table = True
+                        if prose_buf:
+                            prose_text = "\n".join(prose_buf).strip()
+                            prose_buf.clear()
+                            if prose_text:
+                                segments.append(("prose", prose_text))
+                        segments.append(
+                            ("table", lines[i], lines[i + 1], lines[i + 2 : j])
+                        )
+                        i = j
+                        continue
+        prose_buf.append(lines[i])
+        i += 1
+
+    if not found_table:
+        return None
+    if prose_buf:
+        prose_text = "\n".join(prose_buf).strip()
+        if prose_text:
+            segments.append(("prose", prose_text))
+    return segments
+
+
+def _split_oversized_table(
+    header_line: str,
+    sep_line: str,
+    data_rows: Sequence[str],
+    *,
+    first_budget: int,
+    max_chars: int,
+) -> list[str]:
+    """Slice table data rows into header-preserving chunks within character budgets."""
+    table_prefix = f"{header_line}\n{sep_line}"
+    slices: list[str] = []
+    cur_rows: list[str] = []
+    budget = max(1, first_budget)
+
+    for row in data_rows:
+        if not cur_rows:
+            cur_rows = [row]
+        elif len("\n".join([table_prefix, *cur_rows, row])) <= budget:
+            cur_rows.append(row)
+        else:
+            slices.append("\n".join([table_prefix, *cur_rows]))
+            cur_rows = [row]
+            budget = max_chars
+
+    if cur_rows:
+        slices.append("\n".join([table_prefix, *cur_rows]))
+    return slices
+
+
 def chunk_document(
     doc: Document,
     body: str,
     max_chars: int = 1200,
     fenced_entry_langs: tuple[str, ...] | list[str] = (),
+    *,
+    split_tables: bool = False,
 ) -> list[Chunk]:
     """Split a Markdown body deterministically into `section` and `fenced-entry` chunks.
 
@@ -99,6 +218,8 @@ def chunk_document(
     """
     if isinstance(max_chars, bool) or not isinstance(max_chars, int) or max_chars < 1:
         raise ValueError(f"max_chars must be a positive integer, got {max_chars!r}")
+    if not isinstance(split_tables, bool):
+        raise ValueError(f"split_tables must be a boolean, got {split_tables!r}")
 
     entry_langs = {
         lang.strip()
@@ -155,7 +276,7 @@ def chunk_document(
                     )
                 block_text = "\n".join(lines[start_idx:total_lines]).rstrip()
                 if block_text:
-                    current_items.append(("atom", block_text))
+                    current_items.append(("fence", block_text))
                 break
 
             block_text = "\n".join(lines[start_idx : idx + 1])
@@ -175,7 +296,7 @@ def chunk_document(
                     )
                 current_items.append(("entry", block_text, attrs))
             else:
-                current_items.append(("atom", block_text))
+                current_items.append(("fence", block_text))
             idx += 1
             continue
 
@@ -199,19 +320,91 @@ def chunk_document(
     for heading, items in sections:
         emitted_in_section = 0
         heading_attached = False
-        prose_atoms: list[str] = []
+        prose_items: list[tuple[str, str]] = []
 
         def flush_prose() -> None:
             nonlocal ord_idx, emitted_in_section, heading_attached
-            if not prose_atoms:
+            if not prose_items:
                 return
             attach = bool(heading) and not heading_attached and emitted_in_section == 0
-            for text in _pack_prose_atoms(
-                prose_atoms,
-                heading=heading,
-                max_chars=max_chars,
-                attach_heading=attach,
-            ):
+            if not split_tables:
+                chunk_texts = _pack_prose_atoms(
+                    [item_text for _kind, item_text in prose_items],
+                    heading=heading,
+                    max_chars=max_chars,
+                    attach_heading=attach,
+                )
+            else:
+                chunk_texts = []
+                pending_atoms: list[str] = []
+                need_heading = attach and bool(heading)
+                for item_kind, item_text in prose_items:
+                    first_overhead = (
+                        (len(heading) + 2)
+                        if (need_heading and not pending_atoms)
+                        else 0
+                    )
+                    if (
+                        item_kind == "atom"
+                        and len(item_text) + first_overhead > max_chars
+                    ):
+                        segments = _extract_table_segments(item_text)
+                        if segments is not None:
+                            for seg in segments:
+                                if seg[0] == "prose":
+                                    pending_atoms.append(seg[1])
+                                else:
+                                    _, header_line, sep_line, data_rows = seg
+                                    full_table = "\n".join(
+                                        [header_line, sep_line, *data_rows]
+                                    )
+                                    curr_overhead = (
+                                        (len(heading) + 2)
+                                        if (need_heading and not pending_atoms)
+                                        else 0
+                                    )
+                                    if (
+                                        len(data_rows) >= 2
+                                        and len(full_table) + curr_overhead > max_chars
+                                    ):
+                                        if pending_atoms:
+                                            chunk_texts.extend(
+                                                _pack_prose_atoms(
+                                                    pending_atoms,
+                                                    heading=heading,
+                                                    max_chars=max_chars,
+                                                    attach_heading=need_heading,
+                                                )
+                                            )
+                                            pending_atoms.clear()
+                                            need_heading = False
+                                            curr_overhead = 0
+                                        slices = _split_oversized_table(
+                                            header_line,
+                                            sep_line,
+                                            data_rows,
+                                            first_budget=max_chars - curr_overhead,
+                                            max_chars=max_chars,
+                                        )
+                                        if need_heading and slices:
+                                            slices[0] = f"{heading}\n\n{slices[0]}"
+                                            need_heading = False
+                                        chunk_texts.extend(slices)
+                                    else:
+                                        pending_atoms.append(full_table)
+                            continue
+                    pending_atoms.append(item_text)
+                if pending_atoms:
+                    chunk_texts.extend(
+                        _pack_prose_atoms(
+                            pending_atoms,
+                            heading=heading,
+                            max_chars=max_chars,
+                            attach_heading=need_heading,
+                        )
+                    )
+
+            for text in chunk_texts:
                 chunks.append(
                     Chunk(
                         chunk_id=make_chunk_id(doc.project, doc.doc_id, ord_idx),
@@ -227,11 +420,11 @@ def chunk_document(
                 emitted_in_section += 1
             if attach:
                 heading_attached = True
-            prose_atoms.clear()
+            prose_items.clear()
 
         for item in items:
-            if item[0] == "atom":
-                prose_atoms.append(item[1])
+            if item[0] in ("atom", "fence"):
+                prose_items.append((item[0], item[1]))
             else:
                 flush_prose()
                 _, block_text, attrs = item

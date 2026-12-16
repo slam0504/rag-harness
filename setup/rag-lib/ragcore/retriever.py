@@ -27,7 +27,7 @@ from ragcore.contracts import (
 )
 from ragcore.storage_memory import InMemoryBackend
 from ragcore.storage_sqlite import SqliteFtsStorage
-from ragcore.tokenize import tokenize
+from ragcore.tokenize import extract_cjk_phrases, tokenize
 
 _DEFAULT_INACTIVE_STATUSES: tuple[str, ...] = (
     "superseded",
@@ -432,6 +432,9 @@ def retrieve(
         val = normalized_filters[key]
         if val is not None:
             backend_filters[key] = val
+    cjk_phrases = extract_cjk_phrases(text)
+    if cjk_phrases:
+        backend_filters["cjk_phrases"] = cjk_phrases
 
     hits: list[dict[str, Any]] = []
     if limit > 0:

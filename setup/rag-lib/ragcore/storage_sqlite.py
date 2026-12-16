@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Mapping, Sequence
 import json
 import os
 import sqlite3
 from typing import Any
+import unicodedata
 import urllib.parse
 
 from ragcore.contracts import (
@@ -20,7 +22,15 @@ from ragcore.contracts import (
     StorageBackend,
     raw_hit_sort_key,
 )
-from ragcore.tokenize import indexed_text, to_match_expression
+from ragcore.tokenize import (
+    cjk_phrases_from_tokens,
+    compute_cjk_phrase_boost,
+    compute_cjk_saturated_tf,
+    indexed_text,
+    is_cjk_char,
+    to_match_expression,
+    tokenize,
+)
 
 ENGINE_MARKER: str = "rag-harness"
 
@@ -341,7 +351,30 @@ class SqliteFtsStorage(StorageBackend):
             where_clauses.append(f"{_EFFECTIVE_STATUS_SQL} NOT IN ({placeholders})")
             params.extend(exclude_statuses)
 
-        params.append(int(limit))
+        clean_tokens = [
+            tok.lower()
+            for tok in tokens
+            if isinstance(tok, str) and tok and tok.strip()
+        ]
+        cjk_tokens = list(
+            dict.fromkeys(
+                unicodedata.normalize("NFKC", tok).lower()
+                for tok in clean_tokens
+                if is_cjk_char(tok)
+            )
+        )
+        raw_phrases = flt.get("cjk_phrases")
+        if isinstance(raw_phrases, (list, tuple)):
+            phrases = [p for p in raw_phrases if isinstance(p, str) and p]
+        else:
+            phrases = cjk_phrases_from_tokens(clean_tokens)
+        needs_cjk_boost = (len(cjk_tokens) >= 2) or bool(phrases)
+
+        limit_clause = ""
+        if not needs_cjk_boost:
+            params.append(int(limit))
+            limit_clause = " LIMIT ?"
+
         sql = (
             "SELECT "
             "-bm25(chunks) AS score, "
@@ -351,8 +384,8 @@ class SqliteFtsStorage(StorageBackend):
             "JOIN chunk_meta AS cm ON cm.chunk_id = chunks.chunk_id "
             "JOIN docs AS d ON d.project = cm.project AND d.doc_id = cm.doc_id "
             f"WHERE {' AND '.join(where_clauses)} "
-            "ORDER BY score DESC, cm.project ASC, cm.doc_id ASC, cm.ord ASC "
-            "LIMIT ?"
+            "ORDER BY score DESC, cm.project ASC, cm.doc_id ASC, cm.ord ASC"
+            f"{limit_clause}"
         )
 
         try:
@@ -365,8 +398,20 @@ class SqliteFtsStorage(StorageBackend):
 
         hits: list[RawHit] = []
         for row in rows:
-            raw_score = float(row["score"])
-            score = 0.0 if raw_score == 0.0 else raw_score
+            if needs_cjk_boost:
+                heading = row["heading"]
+                body_text = row["text"]
+                searchable_text = f"{heading}\n{body_text}" if heading else body_text
+                score = compute_cjk_phrase_boost(
+                    searchable_text, phrases, cjk_tokens
+                ) + compute_cjk_saturated_tf(
+                    Counter(tokenize(searchable_text)), clean_tokens
+                )
+            else:
+                raw_score = float(row["score"])
+                score = 0.0 if raw_score == 0.0 else raw_score
+            if score == 0.0:
+                score = 0.0
             hits.append(
                 RawHit(
                     score=score,
@@ -381,7 +426,7 @@ class SqliteFtsStorage(StorageBackend):
                 )
             )
         hits.sort(key=raw_hit_sort_key)
-        return hits
+        return hits[: int(limit)]
 
     def get_document(self, project: str, doc_id: str) -> dict[str, Any] | None:
         """Fetch stored document metadata dict for `(project, doc_id)`, or None."""
