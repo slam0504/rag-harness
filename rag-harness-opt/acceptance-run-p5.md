@@ -9,10 +9,10 @@
 - 指定案例（1 個）：RHO_S07_1
 - 必驗案例 1 個（指定共 1 個案例，核准例外 0 個；規格共 13 個案例）：通過 1 個、未通過 0 個
 - 指令：PYTHONPATH=setup/rag-lib python3 /Users/eason/playground/workflow/bdd-acceptance/tools/junit_runner.py --out {junit_dir} --pattern 'test_rag_*.py' setup/rag-lib/tests
-- 開始：2026-12-16T21:47:38.512+08:00
-- 結束：2026-12-16T21:48:21.899+08:00
+- 開始：2026-12-16T21:59:27.880+08:00
+- 結束：2026-12-16T22:00:16.049+08:00
 - 測試指令結束碼：0
-- HEAD：e92309b32908d1e6851d1e3444d92e72e156558a
+- HEAD：bce5cd3a099c4212c11ede03a4993b8a1ef7da34
 - 規格：docs/acceptance/rag-harness-opt.md
 - 規格雜湊：3ac77310574f7f65b7ddd4b80fa3ab5f26a2fada
 - 核准紀錄版本：v1
@@ -23,7 +23,7 @@
 - ac_trace.py 所在 commit：04fd1fff5ace559cb26f6e94331cff7fad2c0745
 - ac_trace.py 位於受測工作目錄之外：是
 - 執行型態：事後回放
-- 執行目錄：/Users/eason/playground/rag-harness-p5/.scratch/ac-runs/d7f28ad5
+- 執行目錄：/Users/eason/playground/rag-harness-p5/.scratch/ac-runs/02cccc1e
 
 ## 未通過案例
 
