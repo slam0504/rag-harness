@@ -6,3 +6,5 @@
 | RHO_S01_2 | test_rag_gitcache.TestRagGitCache::test_RHO_S01_2_enforces_cache_bound_repo_isolation_and_no_cross_request_local_cache | setup/rag-lib/tests/test_rag_gitcache.py |
 | RHO_S02_1 | test_rag_manifest.TestRagInputManifest::test_RHO_S02_1_tracks_input_manifest_fingerprint_and_detects_metadata_or_rule_drift | setup/rag-lib/tests/test_rag_manifest.py |
 | RHO_S02_2 | test_rag_manifest.TestRagInputManifest::test_RHO_S02_2_legacy_index_without_manifest_and_cli_check_stale_stays_read_only | setup/rag-lib/tests/test_rag_manifest.py |
+| RHO_S03_1 | test_rag_citation.TestRagCitationEligibility::test_RHO_S03_1_verify_citation_eligibility_and_entry_source_isolation | setup/rag-lib/tests/test_rag_citation.py |
+| RHO_S03_2 | test_rag_citation.TestRagCitationEligibility::test_RHO_S03_2_tw_adapter_default_compat_and_strict_citation_mode | setup/rag-lib/tests/test_rag_citation.py |

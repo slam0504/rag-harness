@@ -9,7 +9,7 @@ import os
 import sqlite3
 from typing import Any
 
-from ragcore import indexer, provenance, retriever, sourceverify
+from ragcore import contracts, indexer, provenance, retriever, sourceverify
 from ragcore.contracts import (
     CHUNK_KIND_FENCED_ENTRY,
     ERR_INDEX_UNAVAILABLE,
@@ -200,6 +200,105 @@ def _prepare_entry_verification_target(
     return base_doc, source_ids
 
 
+def _verify_entry_sources(
+    doc: Mapping[str, Any],
+    entry_sources: Any,
+    resolved_docs: str | None,
+    resolved_repo: str | None,
+    *,
+    cache: sourceverify.GitSnapshotCache | None = None,
+) -> dict[str, Any]:
+    """Verify fenced-entry `attrs['sources']` without parent-ID shadowing."""
+    parent_by_id: dict[str, Mapping[str, Any]] = {}
+    for src in doc.get("sources") or ():
+        if isinstance(src, Mapping):
+            sid = src.get("id")
+            if isinstance(sid, str) and sid and sid not in parent_by_id:
+                parent_by_id[sid] = src
+
+    synthetic_sources: list[dict[str, Any]] = []
+    synthetic_ids: list[str] = []
+    id_restore: dict[str, str] = {}
+    invalid_reasons: dict[str, str] = {}
+    seen_str_refs: set[str] = set()
+    inline_unnamed_count = 0
+
+    if not isinstance(entry_sources, (list, tuple)):
+        synth_id = "__entry_invalid_sources_0"
+        display_id = (
+            entry_sources.strip()
+            if isinstance(entry_sources, str) and entry_sources.strip()
+            else "__invalid_sources__"
+        )
+        id_restore[synth_id] = display_id
+        synthetic_ids.append(synth_id)
+        invalid_reasons[synth_id] = "invalid-entry-sources"
+    else:
+        for idx, item in enumerate(entry_sources):
+            if isinstance(item, str) and bool(item.strip()):
+                ref_id = item.strip()
+                if ref_id in seen_str_refs:
+                    continue
+                seen_str_refs.add(ref_id)
+                synth_id = f"__entry_ref_{idx}_{ref_id}"
+                id_restore[synth_id] = ref_id
+                synthetic_ids.append(synth_id)
+                if ref_id in parent_by_id:
+                    src_copy = copy.deepcopy(dict(parent_by_id[ref_id]))
+                    src_copy["id"] = synth_id
+                    synthetic_sources.append(src_copy)
+            elif (
+                isinstance(item, Mapping)
+                and isinstance(item.get("kind"), str)
+                and bool(item.get("kind").strip())
+            ):
+                raw_id = item.get("id")
+                if isinstance(raw_id, str) and raw_id:
+                    display_id = raw_id
+                else:
+                    inline_unnamed_count += 1
+                    display_id = f"__entry_inline_{inline_unnamed_count}"
+                synth_id = f"__entry_inline_slot_{idx}"
+                id_restore[synth_id] = display_id
+                inline_copy = copy.deepcopy(dict(item))
+                inline_copy["id"] = synth_id
+                synthetic_sources.append(inline_copy)
+                synthetic_ids.append(synth_id)
+            else:
+                synth_id = f"__entry_invalid_elem_{idx}"
+                raw_id = item.get("id") if isinstance(item, Mapping) else None
+                display_id = (
+                    raw_id
+                    if isinstance(raw_id, str) and raw_id.strip()
+                    else f"__invalid_source_{idx + 1}"
+                )
+                id_restore[synth_id] = display_id
+                synthetic_ids.append(synth_id)
+                invalid_reasons[synth_id] = "invalid-entry-source"
+
+    entry_ver = provenance.verify_document(
+        {
+            "project": doc.get("project", ""),
+            "doc_id": doc.get("doc_id", ""),
+            "sources": synthetic_sources,
+        },
+        resolved_docs,
+        resolved_repo,
+        source_ids=synthetic_ids,
+        cache=cache,
+    )
+    for rec in entry_ver["sources"]:
+        synth_key = str(rec.get("id") or "")
+        if synth_key in invalid_reasons:
+            ver_info = rec.get("verification")
+            if isinstance(ver_info, dict):
+                ver_info["reason"] = invalid_reasons[synth_key]
+        rec["id"] = id_restore.get(synth_key, rec.get("id"))
+    for w in entry_ver["warnings"]:
+        w["source_id"] = id_restore.get(w["source_id"], w["source_id"])
+    return entry_ver
+
+
 def _build_index_info(
     meta_dict: Mapping[str, Any],
     docs: Sequence[Mapping[str, Any]] = (),
@@ -295,6 +394,59 @@ def _list_documents(
     raise RagError(
         ERR_INDEX_UNAVAILABLE, f"backend does not support document enumeration: {label}"
     )
+
+
+def _list_fenced_entries(
+    backend: StorageBackend,
+    *,
+    project: str,
+    doc_id: str,
+    label: str,
+) -> list[tuple[str, int, dict[str, Any]]]:
+    unwrapped = _unwrap_backend(backend)
+    if isinstance(unwrapped, SqliteFtsStorage):
+        try:
+            rows = unwrapped.conn.execute(
+                "SELECT chunk_id, ord, attrs_json FROM chunk_meta "
+                "WHERE project = ? AND doc_id = ? AND kind = ? "
+                "ORDER BY ord ASC",
+                (project, doc_id, CHUNK_KIND_FENCED_ENTRY),
+            ).fetchall()
+        except sqlite3.DatabaseError as exc:
+            raise RagError(
+                ERR_INDEX_UNAVAILABLE, f"index fenced-entry query failed: {label}"
+            ) from exc
+        entries: list[tuple[str, int, dict[str, Any]]] = []
+        for row in rows:
+            attrs = json.loads(row["attrs_json"])
+            entries.append(
+                (
+                    str(row["chunk_id"]),
+                    int(row["ord"]),
+                    dict(attrs) if isinstance(attrs, Mapping) else {},
+                )
+            )
+        return entries
+
+    if isinstance(unwrapped, InMemoryBackend):
+        chunks = [
+            ic.chunk
+            for ic in unwrapped._chunks
+            if ic.project == project
+            and ic.chunk.doc_id == doc_id
+            and ic.chunk.kind == CHUNK_KIND_FENCED_ENTRY
+        ]
+        chunks.sort(key=lambda c: c.ord)
+        return [
+            (
+                str(c.chunk_id),
+                int(c.ord),
+                copy.deepcopy(dict(c.attrs)) if isinstance(c.attrs, Mapping) else {},
+            )
+            for c in chunks
+        ]
+
+    return []
 
 
 def query(
@@ -418,6 +570,8 @@ def verify(
     repo_path: str | None = None,
     read_only: bool = True,
     backend: StorageBackend | None = None,
+    *,
+    include_citation_eligibility: bool = False,
 ) -> dict[str, Any]:
     """Verify declared provenance sources across indexed documents (read-only)."""
     active_backend, owns_backend, label = _open_backend(
@@ -430,6 +584,36 @@ def verify(
         profiles_meta: Mapping[str, Any] = (
             raw_profiles_meta if isinstance(raw_profiles_meta, Mapping) else {}
         )
+
+        supersede_indexes: dict[str, dict[str, Any]] = {}
+        if include_citation_eligibility:
+            docs_snap, entries_snap, _ = retriever._load_corpus_snapshot(
+                _unwrap_backend(active_backend)
+            )
+            if docs_snap or entries_snap:
+                docs_by_project: dict[str, list[Mapping[str, Any]]] = {}
+                for (snap_project, _snap_doc_id), snap_doc in docs_snap.items():
+                    docs_by_project.setdefault(snap_project, []).append(snap_doc)
+                all_projects = set(docs_by_project.keys()) | set(
+                    entries_snap.keys()
+                )
+                for sup_project in sorted(all_projects):
+                    approved_st, draft_st, _inactive_sts = retriever._project_policy(
+                        profiles_meta, sup_project
+                    )
+                    supersede_indexes[sup_project] = contracts.build_supersede_index(
+                        docs_by_project.get(sup_project, ()),
+                        entries_snap.get(sup_project, ()),
+                        approved_status=approved_st,
+                        inherit_entry_doc_status=False,
+                        draft_status=draft_st,
+                    )
+            else:
+                restored = retriever._restore_supersede_indexes(
+                    meta_dict.get("supersede_index")
+                )
+                if restored is not None:
+                    supersede_indexes = restored
 
         docs = _list_documents(
             active_backend,
@@ -452,37 +636,155 @@ def verify(
             ver = provenance.verify_document(
                 doc, resolved_docs, resolved_repo, cache=git_cache
             )
-            documents_out.append(
-                {
-                    "project": doc_project,
-                    "doc_id": doc_doc_id,
-                    "path": str(
-                        provenance._sanitize_rel_path(
-                            doc.get("path", ""), resolved_docs, resolved_repo
-                        )
-                        or ""
-                    ),
-                    "title": str(doc.get("title") or ""),
-                    "document_type": str(doc.get("document_type") or ""),
-                    "status": str(doc.get("status") or ""),
-                    "sources": ver["sources"],
-                    "verification_state": ver["verification_state"],
-                }
-            )
+            doc_record: dict[str, Any] = {
+                "project": doc_project,
+                "doc_id": doc_doc_id,
+                "path": str(
+                    provenance._sanitize_rel_path(
+                        doc.get("path", ""), resolved_docs, resolved_repo
+                    )
+                    or ""
+                ),
+                "title": str(doc.get("title") or ""),
+                "document_type": str(doc.get("document_type") or ""),
+                "status": str(doc.get("status") or ""),
+                "sources": ver["sources"],
+                "verification_state": ver["verification_state"],
+            }
             warnings_raw.extend(ver["warnings"])
+
+            if include_citation_eligibility:
+                approved_status, draft_status, inactive_statuses = (
+                    retriever._project_policy(profiles_meta, doc_project)
+                )
+                proj_sup_idx = supersede_indexes.get(doc_project, {})
+                doc_status = str(doc.get("status") or "")
+                raw_supersedes = doc.get("supersedes")
+                doc_supersedes: Sequence[str] = (
+                    raw_supersedes if isinstance(raw_supersedes, (list, tuple)) else ()
+                )
+                doc_eff_status, _doc_sups, doc_sby = contracts.resolve_chunk_supersede(
+                    proj_sup_idx,
+                    project=doc_project,
+                    doc_id=doc_doc_id,
+                    doc_status=doc_status,
+                    doc_supersedes=doc_supersedes,
+                )
+                doc_elig = contracts.evaluate_citation_eligibility(
+                    exists=True,
+                    status=doc_eff_status,
+                    approved_status=approved_status,
+                    inactive_statuses=inactive_statuses,
+                    superseded_by=doc_sby,
+                    verification_state=ver["verification_state"],
+                )
+
+                entries_out: list[dict[str, Any]] = []
+                for chunk_id, ord_val, attrs in _list_fenced_entries(
+                    active_backend,
+                    project=doc_project,
+                    doc_id=doc_doc_id,
+                    label=label,
+                ):
+                    entry_id = str(attrs.get("id") or attrs.get("entry_id") or "")
+                    raw_entry_status = attrs.get("status")
+                    base_entry_status = (
+                        raw_entry_status
+                        if isinstance(raw_entry_status, str) and raw_entry_status
+                        else draft_status
+                    )
+                    effective_attrs = dict(attrs)
+                    effective_attrs["status"] = base_entry_status
+                    if entry_id and not isinstance(effective_attrs.get("id"), str):
+                        effective_attrs["id"] = entry_id
+
+                    entry_eff_status, _entry_sups, entry_sby = (
+                        contracts.resolve_chunk_supersede(
+                            proj_sup_idx,
+                            project=doc_project,
+                            doc_id=doc_doc_id,
+                            doc_status=doc_status,
+                            doc_supersedes=doc_supersedes,
+                            chunk_kind=CHUNK_KIND_FENCED_ENTRY,
+                            chunk_attrs=effective_attrs,
+                        )
+                    )
+                    if "sources" in attrs:
+                        entry_ver = _verify_entry_sources(
+                            doc,
+                            attrs["sources"],
+                            resolved_docs,
+                            resolved_repo,
+                            cache=git_cache,
+                        )
+                    else:
+                        entry_ver = copy.deepcopy(ver)
+
+                    entry_elig = contracts.evaluate_citation_eligibility(
+                        exists=True,
+                        status=entry_eff_status,
+                        approved_status=approved_status,
+                        inactive_statuses=inactive_statuses,
+                        superseded_by=entry_sby,
+                        verification_state=entry_ver["verification_state"],
+                    )
+                    entries_out.append(
+                        {
+                            "entry_id": entry_id,
+                            "chunk_id": chunk_id,
+                            "ord": ord_val,
+                            "status": entry_eff_status,
+                            "superseded_by": entry_sby,
+                            "sources": entry_ver["sources"],
+                            "verification_state": entry_ver["verification_state"],
+                            "citation_eligibility": entry_elig,
+                        }
+                    )
+                    warnings_raw.extend(entry_ver["warnings"])
+
+                doc_record["superseded_by"] = doc_sby
+                doc_record["citation_eligibility"] = doc_elig
+                doc_record["entries"] = entries_out
+
+            documents_out.append(doc_record)
 
         warnings = _dedupe_sort_warnings(warnings_raw)
         has_violation = any(
             w["code"] in (STATE_SOURCE_HASH_MISMATCH, STATE_LINES_OUT_OF_RANGE)
             for w in warnings
         )
-        return {
+        result: dict[str, Any] = {
             "index": index_info,
             "documents": documents_out,
             "warnings": warnings,
             "ok": len(warnings) == 0,
             "has_violation": has_violation,
         }
+        if include_citation_eligibility and isinstance(doc_id, str) and doc_id:
+            req_project = project if isinstance(project, str) and project else None
+            if not documents_out:
+                req_elig = contracts.evaluate_citation_eligibility(exists=False)
+                req_proj_val = req_project
+            elif len(documents_out) == 1:
+                req_elig = copy.deepcopy(documents_out[0]["citation_eligibility"])
+                req_proj_val = documents_out[0]["project"]
+            else:
+                eligs = [d["citation_eligibility"] for d in documents_out]
+                req_elig = {
+                    "exists": True,
+                    "approved": all(bool(e["approved"]) for e in eligs),
+                    "effective": all(bool(e["effective"]) for e in eligs),
+                    "source_verified": all(bool(e["source_verified"]) for e in eligs),
+                    "citable": all(bool(e["citable"]) for e in eligs),
+                    "reasons": sorted({r for e in eligs for r in e["reasons"]}),
+                }
+                req_proj_val = req_project
+            result["requested"] = {
+                "doc_id": doc_id,
+                "project": req_proj_val,
+                "citation_eligibility": req_elig,
+            }
+        return result
     finally:
         git_cache.clear()
         if owns_backend:
