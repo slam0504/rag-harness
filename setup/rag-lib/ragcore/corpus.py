@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 import fnmatch
+import hashlib
 import os
 import posixpath
 from typing import Any
 
+from ragcore import profile as profile_mod
 from ragcore.chunking import chunk_document
 from ragcore.contracts import (
     Chunk,
@@ -21,6 +23,9 @@ from ragcore.contracts import (
 from ragcore.profile import validate_frontmatter, validate_profile
 
 from . import yamlsubset
+
+CORPUS_PARSER_VERSION: int = 1
+CHUNKING_RULE_VERSION: int = 1
 
 
 def _match_glob(rel_posix_path: str, pattern: str) -> bool:
@@ -194,7 +199,22 @@ def _normalize_supersedes(rel_path: str, raw_supersedes: Any) -> list[str]:
     return out
 
 
-def load_corpus(profile: dict[str, Any], root: str) -> dict[str, Any]:
+def _build_manifest_dict(
+    profile_obj: dict[str, Any], files_list: list[dict[str, str]]
+) -> dict[str, Any]:
+    return {
+        "project_id": str(profile_obj["project_id"]),
+        "profile_sha256": profile_mod.canonical_profile_digest(profile_obj),
+        "parser_version": int(CORPUS_PARSER_VERSION),
+        "chunking_version": int(CHUNKING_RULE_VERSION),
+        "profile_rule_version": int(profile_mod.PROFILE_RULE_VERSION),
+        "files": files_list,
+    }
+
+
+def load_corpus(
+    profile: dict[str, Any], root: str, *, include_manifest: bool = False
+) -> dict[str, Any]:
     """Load, validate, and chunk all corpus documents under `root` for `profile`."""
     profile_errs = validate_profile(profile)
     if profile_errs:
@@ -218,16 +238,21 @@ def load_corpus(profile: dict[str, Any], root: str) -> dict[str, Any]:
     skipped: list[dict[str, str]] = []
     parsed_records: list[tuple[str, dict[str, Any], str]] = []
     accumulated_violations: list[tuple[str, str]] = []
+    files_list: list[dict[str, str]] = []
 
     for rel_path, abs_path in matched_files:
         try:
-            with open(abs_path, "r", encoding="utf-8") as handle:
-                raw_text = handle.read()
+            with open(abs_path, "rb") as handle:
+                raw_bytes = handle.read()
+            file_sha = hashlib.sha256(raw_bytes).hexdigest()
+            raw_text = raw_bytes.decode("utf-8")
         except (OSError, UnicodeDecodeError) as exc:
             raise RagError(
                 ERR_CORPUS_PARSE_ERROR,
                 f"cannot read corpus file {rel_path}: {type(exc).__name__}",
             ) from exc
+
+        files_list.append({"path": rel_path, "sha256": file_sha})
 
         fm, body = _split_frontmatter(rel_path, raw_text)
         if fm is None:
@@ -299,8 +324,46 @@ def load_corpus(profile: dict[str, Any], root: str) -> dict[str, Any]:
         )
 
     skipped.sort(key=lambda item: item["path"])
-    return {
+    result: dict[str, Any] = {
         "documents": documents,
         "chunks": chunks,
         "skipped": skipped,
     }
+    if include_manifest:
+        result["manifest"] = _build_manifest_dict(profile, files_list)
+    return result
+
+
+def collect_corpus_manifest(profile_obj: dict[str, Any], root: str) -> dict[str, Any]:
+    """Collect a deterministic, path-free raw input manifest for `profile_obj` at `root`."""
+    profile_errs = validate_profile(profile_obj)
+    if profile_errs:
+        raise RagError(
+            ERR_PROFILE_INVALID,
+            f"invalid profile: {'; '.join(profile_errs)}",
+            details=profile_errs,
+        )
+
+    if not isinstance(root, str) or not root or not os.path.isdir(root):
+        raise RagError(ERR_CONFIG_ERROR, "corpus root directory not found")
+
+    matched_files = _scan_knowledge_files(
+        root,
+        profile_obj["knowledge_roots"],
+        profile_obj["doc_globs"],
+        profile_obj["exclude_globs"],
+    )
+
+    files_list: list[dict[str, str]] = []
+    for rel_path, abs_path in matched_files:
+        try:
+            with open(abs_path, "rb") as handle:
+                file_sha = hashlib.sha256(handle.read()).hexdigest()
+        except OSError as exc:
+            raise RagError(
+                ERR_CORPUS_PARSE_ERROR,
+                f"cannot read corpus file {rel_path}: {type(exc).__name__}",
+            ) from exc
+        files_list.append({"path": rel_path, "sha256": file_sha})
+
+    return _build_manifest_dict(profile_obj, files_list)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+import hashlib
 import json
 import os
 import re
@@ -23,6 +24,7 @@ _RAG_LIB_DIR = os.path.abspath(
 
 PROFILE_SCHEMA_PATH = os.path.join(_RAG_LIB_DIR, "profile.schema.json")
 PROFILES_DIR = os.path.join(_RAG_LIB_DIR, "profiles")
+PROFILE_RULE_VERSION: int = 1
 _BUILTIN_NAME_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
 _FIELD_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _SAFE_POINTER_RE = re.compile(r"^/(?:[A-Za-z0-9_]+(?:/[A-Za-z0-9_]+)*)?$")
@@ -129,6 +131,25 @@ def validate_profile(profile_dict: Any) -> list[str]:
         errs.append("/draft_status: must differ from approved_status")
 
     return errs
+
+
+def canonical_profile_digest(profile: Mapping[str, Any]) -> str:
+    """Validate `profile` and return its canonical JSON SHA-256 hex digest."""
+    profile_dict: Any = dict(profile) if isinstance(profile, Mapping) else profile
+    errs = validate_profile(profile_dict)
+    if errs:
+        raise RagError(
+            ERR_PROFILE_INVALID,
+            f"invalid profile: {'; '.join(errs)}",
+            details=errs,
+        )
+    payload = json.dumps(
+        profile_dict,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def load_profile(name_or_path: str) -> dict[str, Any]:

@@ -197,6 +197,13 @@ def build_parser(sensitive_paths: Sequence[str] = ()) -> argparse.ArgumentParser
         required=True,
         help="Corpus pair `<profile>:<root>` (repeatable).",
     )
+    p_index.add_argument(
+        "--include-manifest",
+        dest="include_manifest",
+        action="store_true",
+        default=False,
+        help="Include input_manifest_fingerprint in the index summary output.",
+    )
 
     p_query = sub.add_parser(
         "query",
@@ -275,6 +282,19 @@ def build_parser(sensitive_paths: Sequence[str] = ()) -> argparse.ArgumentParser
         default=None,
         help="Override git repository path for snapshot verification.",
     )
+    p_verify.add_argument(
+        "--check-stale",
+        dest="check_stale",
+        action="store_true",
+        default=False,
+        help="Check whether the index is stale relative to --corpus inputs (read-only).",
+    )
+    p_verify.add_argument(
+        "--corpus",
+        action="append",
+        default=None,
+        help="Corpus pair `<profile>:<root>` (repeatable, used with --check-stale).",
+    )
 
     return parser
 
@@ -285,7 +305,11 @@ def _cmd_index(args: argparse.Namespace) -> int:
         profile_spec, root = parse_corpus_spec(spec)
         prof = load_profile(profile_spec)
         corpora.append((prof, root))
-    summary = indexer.build_index(args.db, corpora)
+    summary = indexer.build_index(
+        args.db,
+        corpora,
+        include_manifest=bool(args.include_manifest),
+    )
     sys.stdout.write(canonical_json(summary) + "\n")
     return EXIT_OK
 
@@ -311,6 +335,13 @@ def _cmd_query(args: argparse.Namespace) -> int:
 
 
 def _cmd_verify(args: argparse.Namespace) -> int:
+    if args.corpus and not args.check_stale:
+        raise RagError(ERR_USAGE_ERROR, "--corpus is only valid with --check-stale")
+    if args.check_stale and not args.corpus:
+        raise RagError(
+            ERR_USAGE_ERROR,
+            "--check-stale requires at least one --corpus <profile>:<root>",
+        )
     result = service.verify(
         args.db,
         doc_id=args.doc_id,
@@ -319,6 +350,23 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         repo_path=args.repo_path,
         read_only=True,
     )
+    if args.check_stale:
+        corpora = [
+            (load_profile(profile_spec), root)
+            for profile_spec, root in (parse_corpus_spec(spec) for spec in args.corpus)
+        ]
+        st = service.check_stale(args.db, corpora, read_only=True)
+        result["index"] = st["index"]
+        result["staleness"] = {
+            "stale": st["stale"],
+            "reasons": st["reasons"],
+            "stored_input_manifest_fingerprint": st[
+                "stored_input_manifest_fingerprint"
+            ],
+            "current_input_manifest_fingerprint": st[
+                "current_input_manifest_fingerprint"
+            ],
+        }
     sys.stdout.write(canonical_json(result) + "\n")
     return EXIT_VERIFY_FAILED if result.get("has_violation") else EXIT_OK
 

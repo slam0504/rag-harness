@@ -9,7 +9,7 @@ import os
 import sqlite3
 from typing import Any
 
-from ragcore import provenance, retriever
+from ragcore import indexer, provenance, retriever, sourceverify
 from ragcore.contracts import (
     CHUNK_KIND_FENCED_ENTRY,
     ERR_INDEX_UNAVAILABLE,
@@ -203,6 +203,8 @@ def _prepare_entry_verification_target(
 def _build_index_info(
     meta_dict: Mapping[str, Any],
     docs: Sequence[Mapping[str, Any]] = (),
+    *,
+    include_manifest: bool = False,
 ) -> dict[str, Any]:
     raw_projects = meta_dict.get("projects")
     if isinstance(raw_projects, list):
@@ -217,11 +219,14 @@ def _build_index_info(
         if isinstance(raw_sv, int) and not isinstance(raw_sv, bool)
         else SCHEMA_VERSION
     )
-    return {
+    info: dict[str, Any] = {
         "fingerprint": str(meta_dict.get("fingerprint", "")),
         "schema_version": schema_version,
         "projects": projects,
     }
+    if include_manifest:
+        info["input_manifest_fingerprint"] = meta_dict.get("input_manifest_fingerprint")
+    return info
 
 
 def _list_documents(
@@ -308,6 +313,7 @@ def query(
         db_path, read_only=read_only, backend=backend
     )
     try:
+        git_cache = sourceverify.GitSnapshotCache()
         meta_dict = _validate_backend_meta(active_backend, active_backend.meta(), label)
         raw_profiles_meta = meta_dict.get("profiles_meta")
         profiles_meta: Mapping[str, Any] = (
@@ -384,6 +390,7 @@ def query(
                 resolved_docs,
                 resolved_repo,
                 source_ids=source_ids,
+                cache=git_cache,
             )
             hit["path"] = str(
                 provenance._sanitize_rel_path(
@@ -398,6 +405,7 @@ def query(
         result["warnings"] = _dedupe_sort_warnings(warnings_raw)
         return result
     finally:
+        git_cache.clear()
         if owns_backend:
             active_backend.close()
 
@@ -416,6 +424,7 @@ def verify(
         db_path, read_only=read_only, backend=backend
     )
     try:
+        git_cache = sourceverify.GitSnapshotCache()
         meta_dict = _validate_backend_meta(active_backend, active_backend.meta(), label)
         raw_profiles_meta = meta_dict.get("profiles_meta")
         profiles_meta: Mapping[str, Any] = (
@@ -440,7 +449,9 @@ def verify(
             resolved_docs, resolved_repo = _resolve_paths_for_project(
                 doc_project, profiles_meta, docs_path, repo_path, path_cache
             )
-            ver = provenance.verify_document(doc, resolved_docs, resolved_repo)
+            ver = provenance.verify_document(
+                doc, resolved_docs, resolved_repo, cache=git_cache
+            )
             documents_out.append(
                 {
                     "project": doc_project,
@@ -471,6 +482,37 @@ def verify(
             "warnings": warnings,
             "ok": len(warnings) == 0,
             "has_violation": has_violation,
+        }
+    finally:
+        git_cache.clear()
+        if owns_backend:
+            active_backend.close()
+
+
+def check_stale(
+    db_path: str | StorageBackend | None,
+    corpora: Sequence[tuple[dict[str, Any] | str, str]],
+    *,
+    read_only: bool = True,
+    backend: StorageBackend | None = None,
+) -> dict[str, Any]:
+    """Check whether an existing index is stale relative to `corpora` (read-only)."""
+    active_backend, owns_backend, label = _open_backend(
+        db_path, read_only=read_only, backend=backend
+    )
+    try:
+        meta_dict = _validate_backend_meta(active_backend, active_backend.meta(), label)
+        staleness = indexer.check_index_staleness(meta_dict, corpora)
+        return {
+            "index": _build_index_info(meta_dict, include_manifest=True),
+            "stale": staleness["stale"],
+            "reasons": staleness["reasons"],
+            "stored_input_manifest_fingerprint": staleness[
+                "stored_input_manifest_fingerprint"
+            ],
+            "current_input_manifest_fingerprint": staleness[
+                "current_input_manifest_fingerprint"
+            ],
         }
     finally:
         if owns_backend:

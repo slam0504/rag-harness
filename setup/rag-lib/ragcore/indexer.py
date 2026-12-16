@@ -13,6 +13,7 @@ import tempfile
 from typing import Any
 import urllib.parse
 
+from ragcore import corpus, profile as profile_mod
 from ragcore.contracts import (
     CHUNK_KIND_FENCED_ENTRY,
     ERR_CONFIG_ERROR,
@@ -137,6 +138,127 @@ def compute_corpus_fingerprint(chunks: Sequence[Chunk]) -> str:
     )
     payload = json.dumps(pairs, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _normalize_manifest_files(raw_files: Any) -> list[dict[str, str]]:
+    if not isinstance(raw_files, Sequence) or isinstance(raw_files, (str, bytes)):
+        return []
+    normalized: list[dict[str, str]] = []
+    for item in raw_files:
+        if isinstance(item, Mapping):
+            normalized.append(
+                {
+                    "path": str(item.get("path", "")),
+                    "sha256": str(item.get("sha256", "")),
+                }
+            )
+    normalized.sort(key=lambda entry: (entry["path"], entry["sha256"]))
+    return normalized
+
+
+def compute_input_manifest_fingerprint(manifests: Sequence[Mapping[str, Any]]) -> str:
+    """Compute a deterministic SHA-256 over normalized input manifests."""
+    normalized: list[dict[str, Any]] = []
+    for item in manifests:
+        normalized.append(
+            {
+                "project_id": str(item.get("project_id", "")),
+                "profile_sha256": str(item.get("profile_sha256", "")),
+                "parser_version": int(item.get("parser_version", 0)),
+                "chunking_version": int(item.get("chunking_version", 0)),
+                "profile_rule_version": int(item.get("profile_rule_version", 0)),
+                "files": _normalize_manifest_files(item.get("files")),
+            }
+        )
+    normalized.sort(key=lambda entry: entry["project_id"])
+    payload = json.dumps(
+        normalized,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def check_index_staleness(
+    meta: Mapping[str, Any],
+    corpora: Sequence[tuple[dict[str, Any] | str, str]],
+) -> dict[str, Any]:
+    """Compare stored index input manifest metadata against current corpora (read-only)."""
+    resolved = _resolve_corpora(corpora)
+    manifests = [corpus.collect_corpus_manifest(prof, root) for prof, root in resolved]
+    current_fp = compute_input_manifest_fingerprint(manifests)
+
+    stored_fp = meta.get("input_manifest_fingerprint")
+    stored_manifest = meta.get("input_manifest")
+    if (
+        not isinstance(stored_fp, str)
+        or not stored_fp
+        or not isinstance(stored_manifest, Mapping)
+    ):
+        return {
+            "stale": True,
+            "reasons": ["missing_input_manifest"],
+            "stored_input_manifest_fingerprint": None,
+            "current_input_manifest_fingerprint": current_fp,
+        }
+
+    reasons: set[str] = set()
+    if (
+        stored_manifest.get("parser_version") != int(corpus.CORPUS_PARSER_VERSION)
+        or stored_manifest.get("chunking_version") != int(corpus.CHUNKING_RULE_VERSION)
+        or stored_manifest.get("profile_rule_version") != int(profile_mod.PROFILE_RULE_VERSION)
+    ):
+        reasons.add("rule_version_changed")
+
+    raw_stored_projects = stored_manifest.get("projects")
+    stored_projects: Mapping[str, Any] = (
+        raw_stored_projects if isinstance(raw_stored_projects, Mapping) else {}
+    )
+    curr_projects = {str(m["project_id"]): m for m in manifests}
+
+    stored_keys = {str(k) for k in stored_projects.keys()}
+    curr_keys = set(curr_projects.keys())
+
+    for proj in sorted(curr_keys - stored_keys):
+        reasons.add(f"project_added:{proj}")
+    for proj in sorted(stored_keys - curr_keys):
+        reasons.add(f"project_removed:{proj}")
+
+    for proj in sorted(stored_keys & curr_keys):
+        raw_s_proj = stored_projects.get(proj)
+        s_proj = raw_s_proj if isinstance(raw_s_proj, Mapping) else {}
+        c_proj = curr_projects[proj]
+        if str(s_proj.get("profile_sha256", "")) != str(c_proj["profile_sha256"]):
+            reasons.add(f"profile_changed:{proj}")
+
+        s_files = {
+            item["path"]: item["sha256"]
+            for item in _normalize_manifest_files(s_proj.get("files"))
+        }
+        c_files = {
+            str(item["path"]): str(item["sha256"])
+            for item in c_proj["files"]
+        }
+        for fpath in sorted(set(c_files.keys()) - set(s_files.keys())):
+            reasons.add(f"file_added:{proj}:{fpath}")
+        for fpath in sorted(set(s_files.keys()) - set(c_files.keys())):
+            reasons.add(f"file_removed:{proj}:{fpath}")
+        for fpath in sorted(set(s_files.keys()) & set(c_files.keys())):
+            if s_files[fpath] != c_files[fpath]:
+                reasons.add(f"file_modified:{proj}:{fpath}")
+
+    if stored_fp != current_fp and not reasons:
+        reasons.add("manifest_fingerprint_mismatch")
+
+    sorted_reasons = sorted(reasons)
+    stale = bool(sorted_reasons) or (stored_fp != current_fp)
+    return {
+        "stale": stale,
+        "reasons": sorted_reasons,
+        "stored_input_manifest_fingerprint": stored_fp,
+        "current_input_manifest_fingerprint": current_fp,
+    }
 
 
 def _resolve_corpora(
@@ -326,6 +448,8 @@ def build_index(
     corpora: list[tuple[dict[str, Any], str]],
     embedder: EmbeddingProvider | None = None,
     backend_factory: Any = None,
+    *,
+    include_manifest: bool = False,
 ) -> dict[str, Any]:
     """Load and validate corpora, compute deterministic fingerprint, and rebuild index."""
     if backend_factory is None:
@@ -350,10 +474,12 @@ def build_index(
     tagged_chunks: list[tuple[str, Chunk]] = []
     all_skipped: list[dict[str, str]] = []
     supersede_index_meta: dict[str, dict[str, dict[str, list[str]]]] = {}
+    manifests: list[dict[str, Any]] = []
 
     for profile, root in resolved_corpora:
         project_id = str(profile["project_id"])
-        loaded = load_corpus(profile, root)
+        loaded = corpus.load_corpus(profile, root, include_manifest=True)
+        manifests.append(loaded["manifest"])
         project_docs: list[Document] = loaded["documents"]
         project_chunks: list[Chunk] = loaded["chunks"]
         all_docs.extend(project_docs)
@@ -379,6 +505,19 @@ def build_index(
     all_skipped.sort(key=lambda item: (item["path"], item["reason"]))
 
     fingerprint = compute_corpus_fingerprint(all_chunks)
+    input_manifest_fp = compute_input_manifest_fingerprint(manifests)
+    input_manifest_meta = {
+        "parser_version": int(corpus.CORPUS_PARSER_VERSION),
+        "chunking_version": int(corpus.CHUNKING_RULE_VERSION),
+        "profile_rule_version": int(profile_mod.PROFILE_RULE_VERSION),
+        "projects": {
+            str(m["project_id"]): {
+                "profile_sha256": str(m["profile_sha256"]),
+                "files": list(m["files"]),
+            }
+            for m in sorted(manifests, key=lambda item: str(item["project_id"]))
+        },
+    }
     profiles_meta = _build_profiles_meta(resolved_corpora)
     projects = sorted(profiles_meta.keys())
 
@@ -386,6 +525,8 @@ def build_index(
         "engine": ENGINE_MARKER,
         "schema_version": SCHEMA_VERSION,
         "fingerprint": fingerprint,
+        "input_manifest_fingerprint": input_manifest_fp,
+        "input_manifest": input_manifest_meta,
         "projects": projects,
         "profiles_meta": profiles_meta,
         "supersede_index": supersede_index_meta,
@@ -415,7 +556,7 @@ def build_index(
             vectors = _compute_vectors_if_supported(backend, all_chunks, embedder)
             backend.rebuild(all_chunks, all_docs, meta, vectors=vectors)
 
-    return {
+    summary: dict[str, Any] = {
         "projects": projects,
         "doc_count": len(all_docs),
         "chunk_count": len(all_chunks),
@@ -423,3 +564,6 @@ def build_index(
         "schema_version": SCHEMA_VERSION,
         "skipped": all_skipped,
     }
+    if include_manifest:
+        summary["input_manifest_fingerprint"] = input_manifest_fp
+    return summary
