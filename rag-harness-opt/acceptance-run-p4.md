@@ -9,10 +9,10 @@
 - 指定案例（3 個）：RHO_S05_1、RHO_S06_1、RHO_S06_2
 - 必驗案例 3 個（指定共 3 個案例，核准例外 0 個；規格共 13 個案例）：通過 3 個、未通過 0 個
 - 指令：PYTHONPATH=setup/rag-lib python3 /Users/eason/playground/workflow/bdd-acceptance/tools/junit_runner.py --out {junit_dir} --pattern 'test_rag_*.py' setup/rag-lib/tests
-- 開始：2026-12-16T20:36:41.922+08:00
-- 結束：2026-12-16T20:37:27.885+08:00
+- 開始：2026-12-16T20:54:44.773+08:00
+- 結束：2026-12-16T20:55:28.430+08:00
 - 測試指令結束碼：0
-- HEAD：c3d180122b0155cead64ace43316f82e3b60b2ab
+- HEAD：651e0a81afe071f07077c6d30f45f73b52e09281
 - 規格：docs/acceptance/rag-harness-opt.md
 - 規格雜湊：3ac77310574f7f65b7ddd4b80fa3ab5f26a2fada
 - 核准紀錄版本：v1
@@ -23,7 +23,7 @@
 - ac_trace.py 所在 commit：04fd1fff5ace559cb26f6e94331cff7fad2c0745
 - ac_trace.py 位於受測工作目錄之外：是
 - 執行型態：事後回放
-- 執行目錄：/Users/eason/playground/rag-harness-p4/.scratch/ac-runs/8181d7f4
+- 執行目錄：/Users/eason/playground/rag-harness-p4/.scratch/ac-runs/42400824
 
 ## 未通過案例
 
@@ -42,7 +42,8 @@
 - 紅燈 commit 74fd89dde07e889ed04b9f9b32efc60a3b33b6e5 是 HEAD 的祖先；測試檔 git diff --stat（紅燈 commit 到 HEAD）：
     無差異
 - 紅燈 commit 74fd89dde07e889ed04b9f9b32efc60a3b33b6e5 是 HEAD 的祖先；測試檔 git diff --stat（紅燈 commit 到 HEAD）：
-    無差異
+     setup/rag-lib/tests/test_rag_lookup.py | 171 ++++++++++++++++++++++++++++++++-
+     1 file changed, 169 insertions(+), 2 deletions(-)
 
 ### 以 fake 通過
 
@@ -52,9 +53,9 @@
 - RHO_S06_1｜通過｜預期：三種識別碼皆無須依賴全文切詞即可精確取回目標且跨專案不混淆；`preview` 強制標記 `citable=false` 並完整保留頂層與命中警告、狀態、取代關係與索引指紋；索引未變時 `expand` 正確取回原文，索引重建導致指紋漂移時明確攔截回報版本不符｜關鍵斷言：setup/rag-lib/tests/test_rag_lookup.py:339 # AC-ASSERT: RHO_S06_1 doc_id 精確查詢不需切詞且嚴格隔離專案｜紅燈證據：/Users/eason/playground/rag-harness-records/rag-harness-opt/red-p4.md｜紅燈 commit 74fd89dde07e889ed04b9f9b32efc60a3b33b6e5｜規格雜湊 3ac77310574f7f65b7ddd4b80fa3ab5f26a2fada｜規格資料計畫：fake｜實際資料模式：fake
     - 紅燈失敗訊息：test_rag_lookup.TestRagExactLookupAndTwoStage::test_RHO_S06_1_exact_id_lookup_project_isolation_and_preview_expand_drift_guard｜TypeError｜query() got an unexpected keyword argument 'doc_id'
     - 測試 test_rag_lookup.TestRagExactLookupAndTwoStage::test_RHO_S06_1_exact_id_lookup_project_isolation_and_preview_expand_drift_guard｜setup/rag-lib/tests/test_rag_lookup.py:322｜通過｜資料模式：fake
-- RHO_S06_2｜通過｜預期：MCP `tools/list` 維持精確為 `["rag_query", "rag_verify"]`、全部呼叫 `read_only=True` 且無禁用寫入字串；預設呼叫與修改前基線逐位元組相等；非法參數於 CLI 回傳退出碼 `64`（單行無絕對路徑 stderr）、於 MCP 回傳 `-32602` 或 `isError=true` 無路徑外洩｜關鍵斷言：setup/rag-lib/tests/test_rag_lookup.py:640 # AC-ASSERT: RHO_S06_2 MCP 原始碼維持唯讀契約且不含任何寫入禁用字串｜紅燈證據：/Users/eason/playground/rag-harness-records/rag-harness-opt/red-p4.md｜紅燈 commit 74fd89dde07e889ed04b9f9b32efc60a3b33b6e5｜規格雜湊 3ac77310574f7f65b7ddd4b80fa3ab5f26a2fada｜規格資料計畫：fake｜實際資料模式：fake
+- RHO_S06_2｜通過｜預期：MCP `tools/list` 維持精確為 `["rag_query", "rag_verify"]`、全部呼叫 `read_only=True` 且無禁用寫入字串；預設呼叫與修改前基線逐位元組相等；非法參數於 CLI 回傳退出碼 `64`（單行無絕對路徑 stderr）、於 MCP 回傳 `-32602` 或 `isError=true` 無路徑外洩｜關鍵斷言：setup/rag-lib/tests/test_rag_lookup.py:803 # AC-ASSERT: RHO_S06_2 MCP 原始碼維持唯讀契約且不含任何寫入禁用字串｜紅燈證據：/Users/eason/playground/rag-harness-records/rag-harness-opt/red-p4.md｜紅燈 commit 74fd89dde07e889ed04b9f9b32efc60a3b33b6e5｜規格雜湊 3ac77310574f7f65b7ddd4b80fa3ab5f26a2fada｜規格資料計畫：fake｜實際資料模式：fake
     - 紅燈失敗訊息：test_rag_lookup.TestRagExactLookupAndTwoStage::test_RHO_S06_2_cli_and_readonly_mcp_optional_params_baseline_and_error_handling｜AssertionError｜64 != 0 : compact_alpha: USAGE_ERROR: unrecognized arguments: --compact
-    - 測試 test_rag_lookup.TestRagExactLookupAndTwoStage::test_RHO_S06_2_cli_and_readonly_mcp_optional_params_baseline_and_error_handling｜setup/rag-lib/tests/test_rag_lookup.py:629｜通過｜資料模式：fake
+    - 測試 test_rag_lookup.TestRagExactLookupAndTwoStage::test_RHO_S06_2_cli_and_readonly_mcp_optional_params_baseline_and_error_handling｜setup/rag-lib/tests/test_rag_lookup.py:792｜通過｜資料模式：fake
 
 ### 以 sandbox／real 通過
 
