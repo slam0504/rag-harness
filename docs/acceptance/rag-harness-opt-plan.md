@@ -1,0 +1,17 @@
+# 階段規劃書：rag-harness-opt
+
+- 驗收規格路徑：`docs/acceptance/rag-harness-opt.md`
+- 測試清單路徑：`docs/acceptance/rag-harness-opt.tests.md`
+- 核准紀錄路徑（紀錄分支 `workflow-records`）：`rag-harness-opt/acceptance-approval-v1.md`
+- 執行策略：`p1` 至 `p6` 全程循序執行，避免 `setup/rag-lib/ragcore/service.py`、`setup/rag-lib/ragcore/contracts.py`、儲存後端與 `docs/acceptance/rag-harness-opt.tests.md` 發生平行合併衝突。
+
+## 階段切分與責任表
+
+| 階段 | 範圍 | 前置階段 | 共用檔案負責者 | 允許開始條件 | 完成條件（負責案例 ID 與檢查） |
+|---|---|---|---|---|---|
+| `p1`（M1） | `setup/rag-lib/ragcore/sourceverify.py`、`provenance.py`、`indexer.py`、`corpus.py`、`profile.py`、`storage_sqlite.py`、`storage_memory.py`、`service.py`、`cli.py`、`setup/rag-lib/tests/test_rag_gitcache.py`、`test_rag_manifest.py`、`docs/acceptance/rag-harness-opt.tests.md` | 無 | `p1` 先行建立 `corpus.py`／`profile.py` 解析切分規則版本常數與 `service.py`／`cli.py` 唯讀過期檢查選用入口 | `rag-harness-opt-base-v1` 已建立且 `v1` 驗收規格已核准通過 `--verify-chain` | 案例 `RHO_S01_1`、`RHO_S01_2`、`RHO_S02_1`、`RHO_S02_2` 先留 `--red` 紅燈證據再轉綠，既有 `test_rag_*.py` 與 `audit_hygiene.py` 全數通過 |
+| `p2`（M2，高風險獨立） | `setup/rag-lib/ragcore/service.py`、`contracts.py`、`setup/rag-lib/teamwork/tw_adapter.py`、`setup/rag-lib/tests/test_rag_citation.py`、`docs/acceptance/rag-harness-opt.tests.md` | `p1` | `p2` 負責 `contracts.py`／`service.py`／`tw_adapter.py` 引用資格擴充欄位與嚴格模式旗標（預設輸出位元組不變） | `p1` 已 squash 合併至 `feat/rag-harness-opt` 並通過 4.6 驗證與建立新 base tag | 案例 `RHO_S03_1`、`RHO_S03_2` 先留 `--red` 紅燈證據再轉綠，既有 `test_rag_*.py`、`tw_smoke_test.sh` 與 `audit_hygiene.py` 全數通過 |
+| `p3`（M3） | `setup/rag-lib/ragcore/tokenize.py`、`chunking.py`、`corpus.py`、`storage_sqlite.py`、`storage_memory.py`、`retriever.py`、`profile.py`、`setup/rag-lib/tests/test_rag_cjk.py`、`docs/acceptance/rag-harness-opt.tests.md` | `p2` | `p3` 負責 CJK 詞組／同列排序加權、超長表格選用保表頭分片與更新 `corpus.py`／`profile.py` 切分規則版本常數 | `p2` 已合併至 `feat/rag-harness-opt` 並通過 4.6 驗證與建立新 base tag | 案例 `RHO_S04_1`、`RHO_S04_2` 先留 `--red` 紅燈證據再轉綠，既有 `test_rag_*.py` 與 `audit_hygiene.py` 全數通過 |
+| `p4`（M4） | `setup/rag-lib/ragcore/compact.py`、`service.py`、`cli.py`、`mcp_server.py`、`contracts.py`、`retriever.py`、`storage_sqlite.py`、`storage_memory.py`、`setup/rag-lib/tests/test_rag_compact.py`、`test_rag_lookup.py`、`test_rag_mcp.py`、`docs/acceptance/rag-harness-opt.tests.md` | `p3` | `p4` 統一接線 `compact.py`、精確 ID 與 `preview`／`expand` 至 `service.py`、`cli.py`、`mcp_server.py`（維持兩工具唯讀清單不變） | `p3` 已合併至 `feat/rag-harness-opt` 並通過 4.6 驗證與建立新 base tag | 案例 `RHO_S05_1`、`RHO_S06_1`、`RHO_S06_2` 先留 `--red` 紅燈證據再轉綠，既有 `test_rag_*.py`、`tw_smoke_test.sh` 與 `audit_hygiene.py` 全數通過 |
+| `p5`（M5） | `skills/SKILL.md`、`skills/README.md`、`skills/shared/*`、`skills/_skill-template.md`、`skills/_placeholder-template.md`、`setup/install.sh`、`setup/tests/test_install.sh`、`setup/rag-lib/tests/test_rag_skills_split.py`、`docs/acceptance/rag-harness-opt.tests.md` | `p4` | `p5` 獨立負責 `skills/` 三層範本按需拆讀與安裝器檢查 | `p4` 已合併至 `feat/rag-harness-opt` 並通過 4.6 驗證與建立新 base tag | 案例 `RHO_S07_1` 先留 `--red` 紅燈證據再轉綠，`setup/install.sh --check`、`setup/tests/test_install.sh` 與 `audit_hygiene.py` 全數通過 |
+| `p6`（M6） | `setup/rag-lib/CONTRACTS.md`、`README.md`、`setup/rag-lib/tests/test_rag_acceptance.py`、`setup/rag-lib/teamwork/tw_smoke_test.sh`、`setup/tests/test_workflow_compat.sh`、`docs/acceptance/rag-harness-opt.tests.md` | `p5` | `p6` 負責更新契約附錄與說明文件並完成端到端總驗收 | `p5` 已合併至 `feat/rag-harness-opt` 並通過 4.6 驗證與建立新 base tag | 案例 `RHO_S07_2` 先留 `--red` 紅燈證據再轉綠，並通過完整 `ac_trace.py --run`（無 `--cases`／`--regression`）、`--verify-chain`、`run_rag_all.sh`、`test_workflow_compat.sh` 與 `audit_hygiene.py` |
