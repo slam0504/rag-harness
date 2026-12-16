@@ -13,3 +13,4 @@
 | RHO_S05_1 | test_rag_compact.TestRagCompactFormat::test_RHO_S05_1_compact_query_deduplicates_interleaved_sources_and_roundtrips_byte_for_byte | setup/rag-lib/tests/test_rag_compact.py |
 | RHO_S06_1 | test_rag_lookup.TestRagExactLookupAndTwoStage::test_RHO_S06_1_exact_id_lookup_project_isolation_and_preview_expand_drift_guard | setup/rag-lib/tests/test_rag_lookup.py |
 | RHO_S06_2 | test_rag_lookup.TestRagExactLookupAndTwoStage::test_RHO_S06_2_cli_and_readonly_mcp_optional_params_baseline_and_error_handling | setup/rag-lib/tests/test_rag_lookup.py |
+| RHO_S07_1 | test_rag_skills_split.TestRagSkillsOnDemandSplit::test_RHO_S07_1_skills_on_demand_delegation_split_verify_scope_and_installer_check | setup/rag-lib/tests/test_rag_skills_split.py |

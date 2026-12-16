@@ -31,20 +31,29 @@ AUDIT_HYGIENE_PY="${RAG_LIB_DIR}/tests/audit_hygiene.py"
 WORKFLOW_URL="https://github.com/slam0504/workflow"
 
 print_usage() {
-  cat <<'EOF'
-usage:
-  install.sh --init (--example | --profile <path> --kb <dir>) [--db <path>] [--home <dir>]
-  install.sh --install [--home <dir>] [--example | --profile <path> --kb <dir>] [--db <path>]
-  install.sh --uninstall [--home <dir>]
-  install.sh --check [--root <dir>]
-  install.sh --print-workflow-cmd [--home <dir>] [--db <path>]
-  install.sh --help | -h
-EOF
+  printf '%s\n' \
+    "usage:" \
+    "  install.sh --init (--example | --profile <path> --kb <dir>) [--db <path>] [--home <dir>]" \
+    "  install.sh --install [--home <dir>] [--example | --profile <path> --kb <dir>] [--db <path>]" \
+    "  install.sh --uninstall [--home <dir>]" \
+    "  install.sh --check [--root <dir>]" \
+    "  install.sh --print-workflow-cmd [--home <dir>] [--db <path>]" \
+    "  install.sh --help | -h"
 }
 
 usage_error() {
-  print_usage >&2
   exit 64
+}
+
+mask_cli_token() {
+  local tok="${1}"
+  if [[ "${tok}" == *"/"* || "${tok}" == *"\\"* || "${tok}" == *":"* ]]; then
+    printf '%s\n' "<path>"
+  elif [[ "${tok}" != *$'\n'* && "${tok}" != *$'\r'* && "${tok}" =~ ^--?[A-Za-z0-9][A-Za-z0-9_-]*$ ]]; then
+    printf '%s\n' "${tok}"
+  else
+    printf '%s\n' "<arg>"
+  fi
 }
 
 abspath_py() {
@@ -601,7 +610,7 @@ run_init() {
         exit 0
         ;;
       *)
-        echo "ERROR: unknown --init option: ${1}" >&2
+        echo "ERROR: unknown --init option: $(mask_cli_token "${1}")" >&2
         usage_error
         ;;
     esac
@@ -714,7 +723,7 @@ run_install() {
         exit 0
         ;;
       *)
-        echo "ERROR: unknown --install option: ${1}" >&2
+        echo "ERROR: unknown --install option: $(mask_cli_token "${1}")" >&2
         usage_error
         ;;
     esac
@@ -813,7 +822,7 @@ run_uninstall() {
         exit 0
         ;;
       *)
-        echo "ERROR: unknown --uninstall option: ${1}" >&2
+        echo "ERROR: unknown --uninstall option: $(mask_cli_token "${1}")" >&2
         usage_error
         ;;
     esac
@@ -849,21 +858,21 @@ run_check() {
         exit 0
         ;;
       *)
-        echo "ERROR: unknown --check option: ${1}" >&2
+        echo "ERROR: unknown --check option: $(mask_cli_token "${1}")" >&2
         usage_error
         ;;
     esac
   done
 
   if [[ ! -d "${check_root}" ]]; then
-    echo "ERROR: check root directory not found: ${check_root}" >&2
+    echo "ERROR: check root directory not found" >&2
     exit 1
   fi
   check_root="$(abspath_py "${check_root}")"
 
   local skills_dir="${check_root}/skills"
   if [[ ! -d "${skills_dir}" ]]; then
-    echo "ERROR: missing skills directory under ${check_root}" >&2
+    echo "ERROR: missing skills directory" >&2
     exit 1
   fi
 
@@ -892,11 +901,18 @@ sys.path.insert(0, sys.argv[1])
 from ragcore import yamlsubset  # noqa: E402
 
 skill_md_path = sys.argv[2]
+check_root = sys.argv[3]
 try:
     with open(skill_md_path, "r", encoding="utf-8") as handle:
         raw_text = handle.read()
 except (OSError, UnicodeDecodeError) as exc:
-    sys.stderr.write("ERROR: cannot read SKILL.md: %s\n" % exc)
+    if isinstance(exc, UnicodeDecodeError):
+        sys.stderr.write("ERROR: cannot read skills/SKILL.md: invalid UTF-8 encoding\n")
+    else:
+        reason = " ".join(str(exc.strerror or type(exc).__name__).splitlines()).strip()
+        reason = reason.replace(check_root, "<root>")
+        reason = re.sub(r"(?:[A-Za-z]:[\\/][^\s\x27\"]+|/(?:[^\s/\x27\"]+/)+[^\s/\x27\"]*)", "<path>", reason)
+        sys.stderr.write("ERROR: cannot read skills/SKILL.md: %s\n" % reason)
     sys.exit(1)
 
 lines = raw_text.splitlines()
@@ -958,7 +974,11 @@ while i < len(fm_lines):
 try:
     fm = yamlsubset.parse("\n".join(normalized_lines))
 except yamlsubset.YamlError as exc:
-    sys.stderr.write("ERROR: invalid skills/SKILL.md frontmatter: %s\n" % exc)
+    m_ln = re.match(r"^line\s+(\d+):", str(exc).strip())
+    if m_ln:
+        sys.stderr.write("ERROR: invalid skills/SKILL.md frontmatter (line %s): YAML syntax error\n" % m_ln.group(1))
+    else:
+        sys.stderr.write("ERROR: invalid skills/SKILL.md frontmatter: YAML syntax error\n")
     sys.exit(1)
 
 if not isinstance(fm, dict):
@@ -970,22 +990,57 @@ for field in ("name", "description"):
     if not isinstance(val, str) or not val.strip():
         sys.stderr.write("ERROR: skills/SKILL.md frontmatter missing non-empty \x27%s\x27\n" % field)
         sys.exit(1)
-' "${RAG_LIB_DIR}" "${skills_dir}/SKILL.md"
+' "${RAG_LIB_DIR}" "${skills_dir}/SKILL.md" "${check_root}"
+
+  # Verify all skills/shared/*.md relative references in SKILL.md and shared/ai-operations.md exist and are non-empty.
+  python3 -c '
+import os
+import re
+import sys
+
+check_root = sys.argv[1]
+source_rels = sys.argv[2:]
+ref_re = re.compile(r"skills/shared/[A-Za-z0-9_.-]+\.md")
+shared_real_prefix = os.path.realpath(os.path.join(check_root, "skills", "shared")) + os.sep
+
+refs = set()
+for rel_src in source_rels:
+    src_abs = os.path.join(check_root, rel_src)
+    try:
+        with open(src_abs, "r", encoding="utf-8") as handle:
+            refs.update(ref_re.findall(handle.read()))
+    except (OSError, UnicodeDecodeError) as exc:
+        if isinstance(exc, UnicodeDecodeError):
+            sys.stderr.write("ERROR: cannot read %s: invalid UTF-8 encoding\n" % rel_src)
+        else:
+            reason = " ".join(str(exc.strerror or type(exc).__name__).splitlines()).strip()
+            reason = reason.replace(check_root, "<root>")
+            reason = re.sub(r"(?:[A-Za-z]:[\\/][^\s\x27\"]+|/(?:[^\s/\x27\"]+/)+[^\s/\x27\"]*)", "<path>", reason)
+            sys.stderr.write("ERROR: cannot read %s: %s\n" % (rel_src, reason))
+        sys.exit(1)
+
+for ref_rel in sorted(refs):
+    target = os.path.join(check_root, ref_rel)
+    target_real = os.path.realpath(target)
+    if not target_real.startswith(shared_real_prefix) or not os.path.isfile(target) or os.path.getsize(target) <= 0:
+        sys.stderr.write("ERROR: referenced non-empty skill sub-file missing: %s\n" % ref_rel)
+        sys.exit(1)
+' "${check_root}" "skills/SKILL.md" "skills/shared/ai-operations.md"
 
   # Run repository hygiene audit on CHECK_ROOT/skills using the main repo's audit_hygiene.py.
-  if ! python3 "${AUDIT_HYGIENE_PY}" --root "${check_root}" --paths skills >/dev/null; then
-    echo "ERROR: skills/ failed audit_hygiene check under ${check_root}" >&2
+  if ! python3 "${AUDIT_HYGIENE_PY}" --root "${check_root}" --paths skills >/dev/null 2>&1; then
+    echo "ERROR: skills/ failed audit_hygiene check" >&2
     exit 1
   fi
 
   local mcp_entry="${check_root}/setup/rag-lib/rag_mcp.py"
   local tw_entry="${check_root}/setup/rag-lib/teamwork/tw_adapter.py"
   if [[ ! -f "${mcp_entry}" || ! -r "${mcp_entry}" ]]; then
-    echo "ERROR: missing or unreadable setup/rag-lib/rag_mcp.py under ${check_root}" >&2
+    echo "ERROR: missing or unreadable setup/rag-lib/rag_mcp.py" >&2
     exit 1
   fi
   if [[ ! -f "${tw_entry}" || ! -r "${tw_entry}" ]]; then
-    echo "ERROR: missing or unreadable setup/rag-lib/teamwork/tw_adapter.py under ${check_root}" >&2
+    echo "ERROR: missing or unreadable setup/rag-lib/teamwork/tw_adapter.py" >&2
     exit 1
   fi
 
@@ -1012,7 +1067,7 @@ run_print_workflow_cmd() {
         exit 0
         ;;
       *)
-        echo "ERROR: unknown --print-workflow-cmd option: ${1}" >&2
+        echo "ERROR: unknown --print-workflow-cmd option: $(mask_cli_token "${1}")" >&2
         usage_error
         ;;
     esac
@@ -1035,18 +1090,17 @@ run_print_workflow_cmd() {
     fi
   fi
 
-  cat <<EOF
-Workflow integration (${WORKFLOW_URL}):
-  Run the command below inside your cloned workflow directory to connect rag-harness:
-
-  bash install.sh --with-rag "${ROOT}" --rag-db "${db_path}"
-EOF
+  printf '%s\n' \
+    "Workflow integration (${WORKFLOW_URL}):" \
+    "  Run the command below inside your cloned workflow directory to connect rag-harness:" \
+    "" \
+    "  bash install.sh --with-rag \"${ROOT}\" --rag-db \"${db_path}\""
 }
 
 # ─── main ───────────────────────────────────────────────────────────
 
 MODE="${1:-}"
-[[ -n "${MODE}" ]] || usage_error
+[[ -n "${MODE}" ]] || { echo "ERROR: missing required mode (--init, --install, --uninstall, --check, --print-workflow-cmd, or --help)" >&2; usage_error; }
 shift || true
 
 case "${MODE}" in
@@ -1070,7 +1124,7 @@ case "${MODE}" in
     exit 0
     ;;
   *)
-    echo "ERROR: unknown mode: ${MODE}" >&2
+    echo "ERROR: unknown mode: $(mask_cli_token "${MODE}")" >&2
     usage_error
     ;;
 esac
